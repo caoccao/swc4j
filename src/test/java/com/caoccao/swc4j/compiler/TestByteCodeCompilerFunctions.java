@@ -846,6 +846,22 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testOmissionBeyondFirstWord(JdkVersion jdkVersion) throws Exception {
+        for (int count = 31; count <= 33; ++count) {
+            var parameters = IntStream.range(0, count).mapToObj(i -> "a" + i + ": int, ").collect(Collectors.joining());
+            Assertions.assertThat(run(jdkVersion, "$", """
+                    function fn(%sx: string | null = "a") {
+                      return x;
+                    }
+                    function f() {
+                      let g = fn;
+                      return g(%s);
+                    }""".formatted(parameters, "0, ".repeat(count)))).isEqualTo("a");
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testOmittedArgumentsAndNull(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface I {
@@ -1000,6 +1016,140 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
                 export function f(): Object {
                   return new B().g()
                 }""")).isEqualTo(6.0D);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testReceiverBeforeArguments(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  m(x: int): int;
+                }
+                class C {
+                  get m(): (x: int) => int {
+                    n = n * 10 + 1;
+                    return (x: int) => x;
+                  }
+                }
+                let n = 0;
+                function arg() {
+                  n = n * 10 + 2;
+                  return 5;
+                }
+                function f() {
+                  let p: P = new C();
+                  let y = p.m(arg());
+                  return n;
+                }""")).isEqualTo(12);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  m(x: int): int;
+                }
+                function f() {
+                  let o: any = { m: (x: int) => 1 };
+                  let p: P = o;
+                  let arg = () => {
+                    o.m = (x: int) => 2;
+                    return 5;
+                  };
+                  return p.m(arg());
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  x = 1;
+                  m(x: int) {
+                    return x;
+                  }
+                  get() {
+                    return this;
+                  }
+                }
+                function f() {
+                  let i = 0;
+                  let o: C | null = null;
+                  try {
+                    o.m(i++);
+                  } catch (e) {}
+                  return i;
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class C {
+                  x = 1;
+                  m(x: int) {
+                    return x;
+                  }
+                  get() {
+                    return this;
+                  }
+                }
+                function f() {
+                  let i = 0;
+                  let o: C | null = null;
+                  try {
+                    o["m"]?.(i++);
+                  } catch (e) {}
+                  return i;
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  m?(x: int): int;
+                }
+                function f() {
+                  let i = 0;
+                  let p: P = {};
+                  try {
+                    let y = p["m"]?.(i++);
+                    return i;
+                  } catch (e) {
+                    return 100 + i;
+                  }
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  m?(x: int): int;
+                }
+                class C implements P {}
+                function f() {
+                  let i = 0;
+                  let p: P = new C();
+                  try {
+                    let y = p["m"]?.(i++);
+                    return i;
+                  } catch (e) {
+                    return 100 + i;
+                  }
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  m?(x: int): int;
+                }
+                function f() {
+                  let i = 0;
+                  let keys = ["m"];
+                  let p: P = {};
+                  p[keys[i++]]?.(i++);
+                  p = null;
+                  p?.[keys[i++]]?.(i++);
+                  return i;
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  m?(x: int): int;
+                }
+                function f() {
+                  let i = 0;
+                  let keys = ["m"];
+                  let p: P = { m(x: int) { return x + 1; } };
+                  let y = p[keys[i++]]?.(4);
+                  return 10 * i + y;
+                }""")).isEqualTo(15);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P { m?(x?: string | null): string; }
+                function f() {
+                  let key = "m";
+                  let p: P = { m(x: string | null = "d") { return x; } };
+                  return p[key]?.(undefined);
+                }""")).isEqualTo("d");
     }
 
     @ParameterizedTest
@@ -1189,6 +1339,54 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testSpecializedFunctionDefaults(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function id<T, U = T>(x: U): U {
+                  return x;
+                }
+                function f() {
+                  return id<number>(5) / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function id<T, U = T>(x: U): U {
+                  return x;
+                }
+                function f() {
+                  let g = id<number>;
+                  return g(5) / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function id<T, U = T>(x: U): U {
+                  return x;
+                }
+                function f() {
+                  return id<number>?.(5) / 2;
+                }""")).isEqualTo(2.5D);
+        assertNotCompilable(jdkVersion, """
+                function id<T, U>(x: U): U {
+                  return x;
+                }
+                function f() {
+                  return id<number>(5) / 2;
+                }""");
+        assertNotCompilable(jdkVersion, """
+                function id<T>(v: T) {
+                  return v;
+                }
+                function f() {
+                  return id<number, string>(5) / 2;
+                }""");
+        assertNotCompilable(jdkVersion, """
+                function id(x: number) {
+                  return x;
+                }
+                function f() {
+                  return id<int>(5) / 2;
+                }""");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testThisInDefaultParameters(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 class A {
@@ -1329,6 +1527,80 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
                 export function f(): Object {
                   return [g(1), g(1, undefined, 3), g(1, 5, undefined, 7, 8), g(1, 2, 3)]
                 }""")).hasToString("[321.0, 321.0, 2651.0, 321.0]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testUndefinedNullableDefaults(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string | null = "d") {
+                  return x;
+                }
+                function f() {
+                  let z: string | undefined = undefined;
+                  return g(z);
+                }""")).isEqualTo("d");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let fn = (x: string | null = "d") => x;
+                  let z: string | undefined = undefined;
+                  return fn(z);
+                }""")).isEqualTo("d");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  m(x?: string | null): string;
+                }
+                class C implements P {
+                  m(x: string | null = "a"): string {
+                    return x === null ? "N" : x;
+                  }
+                }
+                function f() {
+                  let p: P = new C();
+                  let x: string | undefined = undefined;
+                  return p.m(x);
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  m(x?: string | null): string;
+                }
+                class C {
+                  m(x: string | null = "a"): string {
+                    return x === null ? "N" : x;
+                  }
+                }
+                function f() {
+                  let p: P = new C();
+                  let x: string | undefined = undefined;
+                  return p.m(x);
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string = "d") {
+                  return x;
+                }
+                function f() {
+                  let i = 0;
+                  let y = g(void i++);
+                  return i + ":" + y;
+                }""")).isEqualTo("1:d");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let fn = (x: string | null = "d") => x;
+                  let i = 0;
+                  let y = fn(void i++);
+                  return i + ":" + y;
+                }""")).isEqualTo("1:d");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string | null = "d") {
+                  return x;
+                }
+                function h(): string | undefined {
+                  return undefined;
+                }
+                function f() {
+                  let x: string | undefined | null = null;
+                  return g(h()) + (g(x) === null ? "N" : "D");
+                }""")).isEqualTo("dN");
     }
 
     @ParameterizedTest

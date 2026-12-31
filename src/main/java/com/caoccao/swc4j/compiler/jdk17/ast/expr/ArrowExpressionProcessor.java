@@ -469,11 +469,11 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
         // Null is a value of some parameters, so only the caller knows that it omits the argument
         int omissionSlot = -1;
         if (params.stream().anyMatch(this::isNullableDefault)) {
-            omissionSlot = localVariableTable.allocateTemporary(ConstantJavaType.ABBR_INTEGER);
+            omissionSlot = localVariableTable.allocateTemporary("Ljava/util/BitSet;");
             code.aload(0);
             code.invokestatic(classWriter.getConstantPool().addMethodRef(
-                    FUNCTION_API_UTILS, "takeOmittedArguments", "(Ljava/lang/Object;)I"));
-            code.istore(omissionSlot);
+                    FUNCTION_API_UTILS, "takeOmittedArguments", "(Ljava/lang/Object;)Ljava/util/BitSet;"));
+            code.astore(omissionSlot);
         }
         for (int i = 0; i < params.size(); i++) {
             ISwc4jAstPat param = params.get(i);
@@ -486,13 +486,11 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             boolean isConverted = variableSlots[i] != slots[i];
             List<Integer> missingBranches = List.of();
             List<Integer> endBranches = List.of();
-            if (canBeMissing && isNullableDefault(param) && i < Integer.SIZE) {
+            if (canBeMissing && isNullableDefault(param)) {
                 code.aload(slots[i]);
                 List<Integer> presentBranches = List.of(code.getCurrentOffset());
                 code.ifnonnull(0);
-                code.iload(omissionSlot);
-                CodeGeneratorUtils.loadInt(code, classWriter, 1 << i);
-                code.iand();
+                ForwardingUtils.generateOmissionCheck(code, classWriter, omissionSlot, i);
                 missingBranches = List.of(code.getCurrentOffset());
                 code.ifne(0);
                 CodeGeneratorUtils.patchBranches(code, presentBranches);

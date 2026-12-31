@@ -17,6 +17,7 @@
 package com.caoccao.swc4j.compiler;
 
 import com.caoccao.swc4j.exceptions.JsRangeError;
+import com.caoccao.swc4j.exceptions.JsTypeError;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -1646,6 +1647,64 @@ public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testMixedBigIntOperands(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                function f() {
+                  let x: any = 5n;
+                  let y: any = 1.5;
+                  return x + y;
+                }""")).isInstanceOf(JsTypeError.class);
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                function f() {
+                  let x: any = 5n;
+                  let y: any = 0.5;
+                  return x / y;
+                }""")).isInstanceOf(JsTypeError.class);
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                function f() {
+                  let x: any = 5n;
+                  let y: any = NaN;
+                  return x + y;
+                }""")).isInstanceOf(JsTypeError.class);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x: any = 5n;
+                  let y: any = 1.5;
+                  try {
+                    x += y;
+                    return x;
+                  } catch (e) {
+                    return e.name;
+                  }
+                }""")).isEqualTo("TypeError");
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                function f() {
+                  let x: any = 5n;
+                  let y: any = 1.5;
+                  return x ** y;
+                }""")).isInstanceOf(JsTypeError.class);
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                function f() {
+                  let x = 5n;
+                  let y: any = 1.5;
+                  return x << y;
+                }""")).isInstanceOf(JsTypeError.class);
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                function f() {
+                  let x: any = 5n;
+                  let y: any = 1.5;
+                  return y ** x;
+                }""")).isInstanceOf(JsTypeError.class);
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                function f() {
+                  let x: any = 5n;
+                  let y: any = 1.5;
+                  return y << x;
+                }""")).isInstanceOf(JsTypeError.class);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testNarrowIncrements(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): int {
@@ -2345,6 +2404,29 @@ public class TestByteCodeCompilerExpressions extends BaseTestCompilePrograms {
                   const a = [5];
                   return +a[0]
                 }""")).isEqualTo(5);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testUnaryPlusOnBigInt(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  return +(5n);
+                }""")).isEqualTo(BigInteger.valueOf(5));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  return +(-5n);
+                }""")).isEqualTo(BigInteger.valueOf(-5));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const x: bigint = 5n;
+                  return +x;
+                }""")).isEqualTo(BigInteger.valueOf(5));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x = 5n;
+                  return +(x as bigint);
+                }""")).isEqualTo(BigInteger.valueOf(5));
     }
 
     @ParameterizedTest

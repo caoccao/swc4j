@@ -17,6 +17,7 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.ast.enums.Swc4jAstTsTypeOperatorOp;
+import com.caoccao.swc4j.ast.enums.Swc4jAstUnaryOp;
 import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstBinExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstCallExpr;
@@ -27,6 +28,7 @@ import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstOptChainExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstTsAsExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstUnaryExpr;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
@@ -307,7 +309,9 @@ public final class CallUtils {
         JavaTypeInfo typeInfo =
                 compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(method.owner());
         if (!method.methodInfo().hasMaskedOverload() && args.size() == lastIndex + 1
-                && isUndefinedPossible(method.methodInfo(), args, lastIndex)
+                && (isUndefinedPossible(method.methodInfo(), args, lastIndex)
+                || lastIndex >= 0 && args.get(lastIndex).undefinedOnly()
+                && method.methodInfo().signature().nullableDefaults().contains(lastIndex))
                 && (typeInfo == null || typeInfo.getCapturedVariables().isEmpty())) {
             generateAlternativeCalls(compiler, code, classWriter, ast, args, method, typeArguments);
         } else {
@@ -617,9 +621,10 @@ public final class CallUtils {
                 ? Map.of() : compiler.getMemberResolver().getTypeArguments(receiverType, method.owner()));
         List<?> typeParams = method.methodInfo().signature().typeParams();
         if (typeArgs.isPresent()) {
-            List<ISwc4jAstTsType> types = typeArgs.get().getParams();
-            for (int i = 0; i < Math.min(typeParams.size(), types.size()); i++) {
-                GenericTypeInfo.ElementType type = compiler.getTypeResolver().toElementType(types.get(i));
+            List<GenericTypeInfo.ElementType> types = HeritageUtils.complete(compiler, typeArgs.get(), typeParams,
+                    compiler.getTypeResolver().toTypeArguments(typeArgs));
+            for (int i = 0; i < types.size(); i++) {
+                GenericTypeInfo.ElementType type = types.get(i);
                 typeArguments.put(typeParams.get(i), ConstantJavaType.ABBR_VOID.equals(type.type())
                         ? GenericTypeInfo.ElementType.OBJECT : type);
             }
@@ -664,8 +669,14 @@ public final class CallUtils {
         if (compiler.getTypeResolver().isUndefined(expr)) {
             return new Argument(expr, Argument.TYPE_UNDEFINED);
         }
-        String type = compiler.getTypeResolver().inferTypeFromExpr(expr);
-        return new Argument(expr, type == null ? CodeBuilder.TYPE_NULL : type);
+        GenericTypeInfo.ElementType argument = compiler.getTypeResolver().inferElementType(expr);
+        GenericTypeInfo info = argument.genericTypeInfo();
+        return new Argument(expr, argument.type() == null ? CodeBuilder.TYPE_NULL : argument.type(),
+                info != null && info.isUndefinedOnly() || isVoid(expr));
+    }
+
+    private static boolean isVoid(ISwc4jAstExpr expr) {
+        return expr instanceof Swc4jAstUnaryExpr unary && unary.getOp() == Swc4jAstUnaryOp.Void;
     }
 
     /**
@@ -790,6 +801,9 @@ public final class CallUtils {
      * Can the value of an argument be undefined.
      */
     private static boolean isNullable(Argument arg) {
+        if (isVoid(arg.expr())) {
+            return true;
+        }
         if (arg.isNull() || arg.expr() == null || TypeConversionUtils.isPrimitiveType(arg.type())
                 || Argument.TYPE_FUNCTION.equals(arg.type()) || Argument.TYPE_UNDEFINED.equals(arg.type())) {
             return false;
@@ -806,7 +820,7 @@ public final class CallUtils {
     private static boolean isUndefinedPossible(MethodInfo methodInfo, List<Argument> args, int index) {
         MethodInfo.Signature signature = methodInfo.signature();
         return index >= 0 && signature.defaultParameters().contains(index) && isNullable(args.get(index))
-                && (!signature.nullableDefaults().contains(index) || TypeConversionUtils.isPrimitiveType(
+                && (args.get(index).undefinedOnly() || !signature.nullableDefaults().contains(index) || TypeConversionUtils.isPrimitiveType(
                 ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()).get(index)));
     }
 

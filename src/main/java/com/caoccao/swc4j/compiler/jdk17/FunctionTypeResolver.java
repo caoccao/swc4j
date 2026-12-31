@@ -296,7 +296,7 @@ public final class FunctionTypeResolver {
                     adapterCode.dup();
                     ForwardingUtils.generateOmittedArguments(adapterCode, adapterWriter);
                     adapterCode.invokestatic(adapterWriter.getConstantPool().addMethodRef(
-                            FUNCTION_API_UTILS, "omitArguments", "(Ljava/lang/Object;I)V"));
+                            FUNCTION_API_UTILS, "omitArguments", "(Ljava/lang/Object;Ljava/util/BitSet;)V"));
                 }
             }, (adapterCode, methodInfo) -> CallUtils.generateInterfaceCall(adapterCode, adapterWriter,
                     TypeConversionUtils.descriptorToInternalName(fromType),

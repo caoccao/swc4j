@@ -82,6 +82,7 @@ public final class UpdateExpressionProcessor extends BaseAstProcessor<Swc4jAstUp
                     + AstUtils.getSourceText(compiler, arg));
         }
         location.checkAssignable();
+        location.checkUpdate();
         String type = location.getType();
         boolean isErased = ArithmeticUtils.isErased(compiler, type);
         String primitiveType = TypeConversionUtils.getPrimitiveType(type);

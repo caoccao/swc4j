@@ -76,6 +76,14 @@ public abstract class ValueLocation {
         this.elementType = elementType;
     }
 
+    /** Reject arithmetic updates whose result can leave the declared set of literal values. */
+    public void checkUpdate() throws Swc4jByteCodeCompilerException {
+        var info = getGenericTypeInfo();
+        if (info != null && !info.isConstant() && info.getLiterals() != null) {
+            throw getException(compiler, ast, "An update can leave the declared literal type");
+        }
+    }
+
     /**
      * Check that the declaration of an object allows to change its members.
      *
@@ -86,6 +94,12 @@ public abstract class ValueLocation {
     public static void checkWritable(ByteCodeCompiler compiler, Swc4jAstMemberExpr memberExpr)
             throws Swc4jByteCodeCompilerException {
         GenericTypeInfo typeInfo = compiler.getTypeResolver().inferGenericTypeInfo(memberExpr.getObj());
+        if (typeInfo != null && typeInfo.isTuple() && memberExpr.getProp() instanceof Swc4jAstComputedPropName key
+                && LiteralUtils.getConstant(compiler, key.getExpr()) instanceof BigDecimal index
+                && (index.signum() < 0 || ConstantUtils.toInt(index) == null
+                || !typeInfo.hasRest() && index.compareTo(BigDecimal.valueOf(typeInfo.getElementTypes().size())) >= 0)) {
+            throw getException(compiler, memberExpr, "Tuple index out of bounds");
+        }
         if (typeInfo != null && typeInfo.isReadonly()) {
             throw getException(compiler, memberExpr, "Cannot change " + AstUtils.getSourceText(compiler, memberExpr)
                     + ", because its object is read-only");
@@ -366,8 +380,13 @@ public abstract class ValueLocation {
             return null;
         }
         if (ConstantJavaType.LJAVA_LANG_STRING.equals(objType)) {
-            return isLength ? new LengthLocation(compiler, ast, receiver, objType)
-                    : keyExpr == null ? null : new CharacterLocation(compiler, ast, receiver, keyExpr);
+            if (isLength || keyExpr == null) {
+                return isLength ? new LengthLocation(compiler, ast, receiver, objType) : null;
+            }
+            String keyType = compiler.getTypeResolver().inferTypeFromExpr(keyExpr);
+            return ArithmeticUtils.isErased(compiler, keyType) || ConstantJavaType.LJAVA_LANG_STRING.equals(keyType)
+                    ? new EntryLocation(compiler, ast, receiver, GenericTypeInfo.ElementType.OBJECT, keyExpr, name)
+                    : new CharacterLocation(compiler, ast, receiver, keyExpr);
         }
         if (ConstantJavaType.LJAVA_LANG_OBJECT.equals(objType)) {
             // A private name is never the key of an entry
@@ -423,7 +442,7 @@ public abstract class ValueLocation {
             return new EntryLocation(compiler, ast, receiver,
                     objElementType.withTypeInfo(memberResolver.getCollectionTypeInfo(objElementType)), keyExpr, name);
         }
-        if (name != null && keyExpr == null) {
+        if (name != null) {
             OptionalMethodLocation location =
                     OptionalMethodLocation.of(compiler, ast, receiver, owner, name, objElementType);
             if (location != null) {
@@ -847,7 +866,7 @@ public abstract class ValueLocation {
 
         @Override
         public void generateKey(CodeBuilder code, ClassWriter classWriter) throws Swc4jByteCodeCompilerException {
-            generateIndex(compiler, code, classWriter, keyExpr);
+            generateIndex(compiler, code, classWriter, keyExpr, true);
         }
 
         @Override
@@ -883,7 +902,7 @@ public abstract class ValueLocation {
 
         @Override
         public void generateKey(CodeBuilder code, ClassWriter classWriter) throws Swc4jByteCodeCompilerException {
-            generateIndex(compiler, code, classWriter, keyExpr);
+            generateIndex(compiler, code, classWriter, keyExpr, false);
         }
 
         @Override
@@ -1235,6 +1254,7 @@ public abstract class ValueLocation {
     private static final class ListElementLocation extends ReceiverLocation {
         private final boolean isErased;
         private final ISwc4jAstExpr keyExpr;
+        private final int requiredLength;
 
         private ListElementLocation(
                 ByteCodeCompiler compiler,
@@ -1245,6 +1265,7 @@ public abstract class ValueLocation {
             super(compiler, ast, receiver, getElementType(listTypeInfo, keyExpr));
             this.keyExpr = keyExpr;
             isErased = listTypeInfo == null || !listTypeInfo.isArray();
+            requiredLength = !isErased && listTypeInfo.isTuple() ? listTypeInfo.getRequiredParameterCount() : 0;
         }
 
         private static GenericTypeInfo.ElementType getElementType(
@@ -1263,13 +1284,18 @@ public abstract class ValueLocation {
 
         @Override
         public void generateKey(CodeBuilder code, ClassWriter classWriter) throws Swc4jByteCodeCompilerException {
-            generateIndex(compiler, code, classWriter, keyExpr);
+            generateIndex(compiler, code, classWriter, keyExpr, false);
         }
 
         @Override
         public void generateLoad(CodeBuilder code, ClassWriter classWriter) throws Swc4jByteCodeCompilerException {
-            code.invokestatic(classWriter.getConstantPool().addMethodRef(
-                    ARRAY_LIST_API_UTILS, ConstantJavaMethod.METHOD_GET, "(Ljava/util/List;I)Ljava/lang/Object;"));
+            var cp = classWriter.getConstantPool();
+            if (requiredLength > 0) {
+                CodeGeneratorUtils.loadInt(code, classWriter, requiredLength);
+                code.invokestatic(cp.addMethodRef(ARRAY_LIST_API_UTILS, "getTupleElement", "(Ljava/util/List;II)Ljava/lang/Object;"));
+            } else {
+                code.invokestatic(cp.addMethodRef(ARRAY_LIST_API_UTILS, ConstantJavaMethod.METHOD_GET, "(Ljava/util/List;I)Ljava/lang/Object;"));
+            }
             convertLoadedValue(code, classWriter, ConstantJavaType.LJAVA_LANG_OBJECT);
         }
 
@@ -1450,7 +1476,7 @@ public abstract class ValueLocation {
          * Push an index as an int. An index that is no non-negative integer becomes -1.
          */
         protected static void generateIndex(
-                ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, ISwc4jAstExpr keyExpr)
+                ByteCodeCompiler compiler, CodeBuilder code, ClassWriter classWriter, ISwc4jAstExpr keyExpr, boolean javaArray)
                 throws Swc4jByteCodeCompilerException {
             var cp = classWriter.getConstantPool();
             String keyType = compiler.getExpressionProcessor().generateValue(code, classWriter, keyExpr, null);
@@ -1458,7 +1484,12 @@ public abstract class ValueLocation {
             switch (primitiveType) {
                 case ConstantJavaType.ABBR_LONG -> {
                     ValueConversionUtils.convert(compiler, code, classWriter, keyExpr, keyType, primitiveType);
-                    code.invokestatic(cp.addMethodRef(ConstantJavaType.JAVA_LANG_MATH, "toIntExact", "(J)I"));
+                    if (javaArray) {
+                        code.invokestatic(cp.addMethodRef(ConstantJavaType.JAVA_LANG_MATH, "toIntExact", "(J)I"));
+                    } else {
+                        code.l2d();
+                        code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "toIndex", "(D)I"));
+                    }
                 }
                 case ConstantJavaType.ABBR_FLOAT, ConstantJavaType.ABBR_DOUBLE -> {
                     ValueConversionUtils.convert(

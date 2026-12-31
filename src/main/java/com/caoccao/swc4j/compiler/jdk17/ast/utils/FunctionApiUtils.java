@@ -24,7 +24,9 @@ import java.lang.reflect.Array;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Proxy;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -89,10 +91,10 @@ public final class FunctionApiUtils {
                     : new ClassCastException(function.getClass().getName() + " is not a function");
         }
         Object[] actualArgs = args.clone();
-        int omittedArguments = 0;
+        BitSet omittedArguments = new BitSet();
         for (int i = 0; i < method.getParameterCount(); i++) {
             if (i >= args.length || args[i] == OMITTED) {
-                omittedArguments |= i < Integer.SIZE ? 1 << i : 0;
+                omittedArguments.set(i);
             }
             if (i < args.length && args[i] == OMITTED) {
                 actualArgs[i] = null;
@@ -116,8 +118,7 @@ public final class FunctionApiUtils {
             return call(object, args);
         }
         Method method = object == null ? null : MemberApiUtils.findMethod(object.getClass(), name, args,
-                descriptor == null ? null : PARAMETER_TYPES.computeIfAbsent(descriptor, key -> ScoreUtils
-                        .parseParameterDescriptors(key).stream().map(TypeConversionUtils::getWrapperType).toList()));
+                descriptor == null ? null : PARAMETER_TYPES.computeIfAbsent(descriptor, ScoreUtils::parseParameterDescriptors));
         if (method != null) {
             return invokeWithDefaults(object, method, args);
         }
@@ -130,6 +131,35 @@ public final class FunctionApiUtils {
                     : "The method " + name + " of " + object.getClass().getName() + " does not accept the arguments");
         }
         return call(member, args);
+    }
+
+    /** Resolve a callable property now. Real overloads still need the values of the arguments. */
+    public static Object prepareMember(Object receiver, String name, Class<?> type) {
+        if (receiver == null) {
+            throw new NullPointerException("Cannot read " + name + " of null");
+        }
+        if (receiver instanceof AdaptedValue adapted) {
+            Object object = adapted.swc4j$getAdaptedValue();
+            if (!isFunction(object) && !MemberApiUtils.hasMethod(object, name)) {
+                Object member = ObjectApiUtils.getMember(object, name);
+                if (isFunction(member)) {
+                    return MemberApiUtils.adapt(member, type);
+                }
+                // Evaluate the arguments before reporting a non-callable value, without reading the getter again.
+                return Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type},
+                        (proxy, method, args) -> {
+                            throw getTypeError(name + " is not a function");
+                        });
+            }
+        }
+        return receiver;
+    }
+
+    /** Forward omitted trailing arguments from a generated interface overload. */
+    public static void omitTrailingArguments(Object function, int start, int end) {
+        BitSet arguments = new BitSet();
+        arguments.set(start, end);
+        omitArguments(function, arguments);
     }
 
     private static Method findFunctionMethod(Class<?> clazz) {
@@ -203,23 +233,22 @@ public final class FunctionApiUtils {
         int maskCount = DefaultMaskUtils.getMaskCount(types.length);
         int[] masks = new int[maskCount];
         Object[] actualArgs = args.clone();
-        Object[] maskedArgs = Arrays.copyOf(args, types.length + maskCount);
         boolean isMasked = false;
+        int fixedCount = method.isVarArgs() ? types.length - 1 : types.length;
         for (int i = 0; i < args.length; i++) {
             boolean isOmitted = args[i] == OMITTED;
             actualArgs[i] = isOmitted ? null : args[i];
-            if (i < types.length && (isOmitted || args[i] == null && types[i].isPrimitive())) {
+            if (i < fixedCount && (isOmitted || args[i] == null && types[i].isPrimitive())) {
                 isMasked = true;
                 masks[i / DefaultMaskUtils.MASK_SIZE] |= DefaultMaskUtils.getBit(i);
-                // The value is not used
-                maskedArgs[i] = Array.get(Array.newInstance(types[i], 1), 0);
+                actualArgs[i] = Array.get(Array.newInstance(types[i], 1), 0);
             }
         }
-        Method defaultMethod = !isMasked || method.isVarArgs() ? null : MemberApiUtils.findSyntheticMethod(
-                object.getClass(), DefaultMaskUtils.getMaskedName(method.getName()), types.length + maskCount);
+        Method defaultMethod = !isMasked ? null : MemberApiUtils.findDefaultMethod(method, maskCount);
         if (defaultMethod == null) {
             return invoke(object, method, actualArgs);
         }
+        Object[] maskedArgs = Arrays.copyOf(MemberApiUtils.convertArguments(method, actualArgs), types.length + maskCount);
         for (int i = 0; i < maskCount; i++) {
             maskedArgs[types.length + i] = masks[i];
         }
@@ -246,8 +275,9 @@ public final class FunctionApiUtils {
      * @return true : yes, false : no
      */
     static boolean isFunctionType(Class<?> interfaceClass) {
-        return (interfaceClass.isAnnotationPresent(FunctionalInterface.class)
-                || MemberApiUtils.isDeclaredInTypeScript(interfaceClass)) && findSingleMethod(interfaceClass) != null;
+        Method method = findSingleMethod(interfaceClass);
+        return method != null && (interfaceClass.isAnnotationPresent(FunctionalInterface.class)
+                || MemberApiUtils.isDeclaredInTypeScript(interfaceClass) && MemberApiUtils.getSourceName(method).isMethod());
     }
 
     /**
@@ -283,8 +313,8 @@ public final class FunctionApiUtils {
      * @param function  the function
      * @param arguments the bits of the arguments that the call omits
      */
-    public static void omitArguments(Object function, int arguments) {
-        if (arguments != 0) {
+    public static void omitArguments(Object function, BitSet arguments) {
+        if (arguments != null && !arguments.isEmpty()) {
             isOmissionUsed = true;
             OMISSION.set(new Omission(function, arguments));
         }
@@ -296,13 +326,18 @@ public final class FunctionApiUtils {
      * @param function the function that is called
      * @return the bits of the arguments that the call omits
      */
-    public static int takeOmittedArguments(Object function) {
+    public static BitSet takeOmittedArguments(Object function) {
         Omission omission = isOmissionUsed ? OMISSION.get() : null;
         if (omission == null || omission.function != function) {
-            return 0;
+            return null;
         }
         OMISSION.remove();
         return omission.arguments;
+    }
+
+    /** An absent bit set means all arguments were supplied. */
+    public static boolean isOmitted(BitSet arguments, int index) {
+        return arguments != null && arguments.get(index);
     }
 
     @SuppressWarnings("unchecked")
@@ -310,6 +345,6 @@ public final class FunctionApiUtils {
         throw (E) throwable;
     }
 
-    private record Omission(Object function, int arguments) {
+    private record Omission(Object function, BitSet arguments) {
     }
 }

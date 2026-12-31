@@ -74,6 +74,16 @@ public class TestByteCodeCompilerClassFile extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testArrayTypeBounds(JdkVersion jdkVersion) throws Exception {
+        var type = compile(jdkVersion, """
+                interface A<T> {}
+                interface B<T extends string[]> extends A<T> {}""", false).getClass("B");
+        Assertions.assertThat(type.getTypeParameters()[0].getBounds()).hasSize(1);
+        Assertions.assertThat(type.getTypeParameters()[0].getBounds()[0].getTypeName()).isEqualTo("java.lang.String[]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testClassesOfParentClassLoader(JdkVersion jdkVersion) throws Exception {
         ClassLoader parentClassLoader = compile(jdkVersion, """
                 namespace acme {
@@ -267,6 +277,16 @@ public class TestByteCodeCompilerClassFile extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testExpandedGenericParents(JdkVersion jdkVersion) throws Exception {
+        var type = compile(jdkVersion, """
+                interface A<T, U = T> {}
+                interface B extends A<string>, A<string, string> {}""", false).getClass("B");
+        Assertions.assertThat(type.getGenericInterfaces()).hasSize(1);
+        Assertions.assertThat(type.getGenericInterfaces()[0].getTypeName()).isEqualTo("A<java.lang.String, java.lang.String>");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testFramesOfConstructorsAndFieldInitializers(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "A", """
                 class A {
@@ -328,6 +348,16 @@ public class TestByteCodeCompilerClassFile extends BaseTestCompilePrograms {
                     }
                   }
                 }""")).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testGenericArrayComponents(JdkVersion jdkVersion) throws Exception {
+        var type = compile(jdkVersion, """
+                interface A<T> {}
+                interface B<U> extends A<U[]> {}""", false).getClass("B");
+        Assertions.assertThat(type.getGenericInterfaces()).hasSize(1);
+        Assertions.assertThat(type.getGenericInterfaces()[0].getTypeName()).isEqualTo("A<U[]>");
     }
 
     @ParameterizedTest

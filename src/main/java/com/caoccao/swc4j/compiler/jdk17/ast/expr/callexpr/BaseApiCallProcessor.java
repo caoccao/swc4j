@@ -128,8 +128,10 @@ abstract class BaseApiCallProcessor {
         boolean isNullable = type != null && !TypeConversionUtils.isPrimitiveType(type)
                 && (ArithmeticUtils.isErased(compiler, type)
                 || TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(type)));
-        if (isNullable) {
-            // The variable of an optional parameter can be undefined
+        if (ConstantJavaType.ABBR_LONG.equals(type)) {
+            compiler.getExpressionProcessor().generateValue(code, classWriter, expr, ConstantJavaType.ABBR_DOUBLE);
+            code.d2i();
+        } else if (isNullable) {
             compiler.getExpressionProcessor().generateValue(code, classWriter, expr, ConstantJavaType.LJAVA_LANG_OBJECT);
             CodeGeneratorUtils.loadInt(code, classWriter, defaultValue);
             code.invokestatic(classWriter.getConstantPool().addMethodRef(

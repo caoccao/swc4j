@@ -19,6 +19,7 @@ package com.caoccao.swc4j.compiler.jdk17;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.interfaces.*;
 import com.caoccao.swc4j.ast.pat.Swc4jAstBindingIdent;
+import com.caoccao.swc4j.ast.stmt.Swc4jAstClassDecl;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTsInterfaceDecl;
 import com.caoccao.swc4j.ast.ts.*;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
@@ -129,6 +130,11 @@ public final class TsInterfaceCollector {
             }
         }
         accessorNameResolver.clear();
+        for (var declaration : declarations) {
+            if (declaration.decl() instanceof Swc4jAstClassDecl clazz && clazz.getClazz().getSuperClass().isPresent()) {
+                accessorNameResolver.reserveInheritedMethods(clazz.getClazz().getSuperClass().get());
+            }
+        }
         for (Swc4jAstTsInterfaceDecl interfaceDecl : typeInfos.keySet()) {
             accessorNameResolver.addInterface(interfaceDecl);
         }
@@ -237,7 +243,15 @@ public final class TsInterfaceCollector {
             throws Swc4jByteCodeCompilerException {
         GenericTypeInfo.ElementType type = compiler.getTypeResolver().toValueType(typeAnn);
         // An optional property can be undefined
-        return isOptional ? compiler.getTypeResolver().toOptionalType(type) : type;
+        if (!isOptional) {
+            return type;
+        }
+        var optional = compiler.getTypeResolver().toOptionalType(type);
+        if (compiler.getTypeResolver().isNullable(typeAnn)) {
+            return optional;
+        }
+        var info = optional.genericTypeInfo();
+        return optional.withTypeInfo((info == null ? GenericTypeInfo.ofClass(List.of()) : info).withUndefined());
     }
 
     private void processGetter(
@@ -345,9 +359,7 @@ public final class TsInterfaceCollector {
                     : compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(defaultReturnType);
             boolean isReturningThis = typeAnn.isPresent() && typeAnn.get().getTypeAnn() instanceof Swc4jAstTsThisType;
             List<ISwc4jAstPat> pats = params.stream().map(ISwc4jAstPat.class::cast).toList();
-            String encodedName = JvmNameUtils.encode(name);
-            String jvmName = AccessorNameResolver.isFinalMethod(compiler, encodedName, pats)
-                    ? encodedName + "$" : encodedName;
+            String jvmName = accessorNameResolver.getMethodName(typeInfo, name, pats);
             for (MethodInfo methodInfo : MethodSignatureUtils.getSignatures(compiler, jvmName, pats,
                     returnTypeInfo, false, true, MemberAccess.PUBLIC, isReturningThis, typeParams, typeAnn)) {
                 addMethod(typeInfo, name, methodInfo, isOptional && methodInfo.isAbstract());
@@ -359,11 +371,20 @@ public final class TsInterfaceCollector {
         }
     }
 
+    private boolean isAccessor(JavaTypeInfo typeInfo, MethodInfo method) {
+        return typeInfo.getProperties().values().stream().anyMatch(property ->
+                method.equals(property.getter()) || method.equals(property.setter()))
+                || typeInfo.getParentTypeInfos().stream().anyMatch(parent -> isAccessor(parent, method));
+    }
+
     private void registerFunctionalInterface(JavaTypeInfo typeInfo) {
         Map<String, MethodInfo> methodInfos = new LinkedHashMap<>();
         collectAbstractMethods(typeInfo, methodInfos);
         if (methodInfos.size() == 1) {
             MethodInfo methodInfo = methodInfos.values().iterator().next();
+            if (isAccessor(typeInfo, methodInfo)) {
+                return;
+            }
             compiler.getMemory().getScopedFunctionalInterfaceRegistry().register(
                     typeInfo.getInternalName(), methodInfo.methodName(),
                     ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()), methodInfo.returnType(),

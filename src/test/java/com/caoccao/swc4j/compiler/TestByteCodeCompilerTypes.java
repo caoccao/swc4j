@@ -16,6 +16,7 @@
 
 package com.caoccao.swc4j.compiler;
 
+import com.caoccao.swc4j.exceptions.JsRangeError;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -567,6 +568,87 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testConflictingAncestorArguments(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                interface P<T> {
+                  x: T;
+                }
+                interface Q extends P<string> {}
+                interface R extends P<number> {}
+                interface B extends Q, R {}
+                function f() {
+                  let b: B = { x: "abc" };
+                  let q: R = b;
+                  return q.x / 2;
+                }""");
+        assertNotCompilable(jdkVersion, """
+                interface P<T> {
+                  x: T;
+                }
+                interface Q extends P<string> {}
+                interface R extends P<number> {}
+                class B implements Q, R {
+                  x = "abc";
+                }
+                function f() {
+                  let b: B = new B();
+                  let q: R = b;
+                  return q.x / 2;
+                }""");
+        assertNotCompilable(jdkVersion, """
+                import { Comparable } from "java.lang";
+                interface P extends Comparable<string> {}
+                interface Q extends Comparable<int> {}
+                interface B extends P, Q {}
+                function f() {
+                  return 1;
+                }""");
+        assertNotCompilable(jdkVersion, """
+                interface A<T> {
+                  x: T;
+                }
+                function f() {
+                  let p: A<number, string> = { x: 5 };
+                  return p.x / 2;
+                }""");
+        assertNotCompilable(jdkVersion, """
+                class P<T> {}
+                function f() {
+                  let b = new P<string, int>();
+                  return 1;
+                }""");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testConstTupleElementsAndSpreads(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x = [{ a: 1 }] as const;
+                  x[0].a = 3;
+                  return JSON.stringify(x);
+                }""");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x = [[1]] as const;
+                  x[0].push(2);
+                  return JSON.stringify(x);
+                }""");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let a = [1, 2] as const;
+                  let x = [...a] satisfies [int];
+                  return JSON.stringify(x);
+                }""");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x = [5] satisfies [];
+                  return JSON.stringify(x);
+                }""");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testConstantAssertions(JdkVersion jdkVersion) throws Exception {
         assertNotCompilable(jdkVersion, """
                 function f() {
@@ -594,6 +676,31 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
                   return [o.a, o.b.c[1], t[1], t.length, x, y, t.map((v) => v + "").join("-"), [...o.b.c, 3].length]
                     .join();
                 }""")).isEqualTo("1,2,a,3,1,a,1-a-true,3");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testContextualLiteralBranches(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x = (true ? [5] : [1]) satisfies [number];
+                  return x[0] / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x = (true ? { a: 5 } : { a: 1 }) satisfies { a: number };
+                  return x.a / 2;
+                }""")).isEqualTo(2.5D);
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x = (true ? [1, 2] : [1]) satisfies [int];
+                  return JSON.stringify(x);
+                }""");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x = (true ? { a: 1 } : { b: 2 }) satisfies { a: int };
+                  return JSON.stringify(x);
+                }""");
     }
 
     @ParameterizedTest
@@ -631,6 +738,57 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
                   const a: Record = 1;
                   return a
                 }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDefaultedTypeArguments(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A<T, U = number> {
+                  v: U;
+                }
+                interface B extends A<string> {}
+                function f() {
+                  let b: B = { v: 5 };
+                  return b.v / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P<T, U = T> {
+                  x: U;
+                }
+                function f() {
+                  let b: P<number> = { x: 5 };
+                  return b.x / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A<T, U = T> {
+                  v: U;
+                  constructor(v: U) {
+                    this.v = v;
+                  }
+                }
+                function f() {
+                  let a = new A<number>(5);
+                  return a.v / 2;
+                }""")).isEqualTo(2.5D);
+        assertNotCompilable(jdkVersion, """
+                interface A<T, U = number> {
+                  v: U;
+                }
+                interface B extends A<string> {}
+                function f() {
+                  let b: B = { v: "abc" };
+                  return b.v;
+                }""");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A<T, U = number> {
+                  v: U;
+                }
+                interface B extends A<string>, A<string, number> {}
+                function f() {
+                  let b: B = { v: 5 };
+                  return b.v / 2;
+                }""")).isEqualTo(2.5D);
     }
 
     @ParameterizedTest
@@ -1662,6 +1820,73 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
                 export function f(): string {
                   const m="k=v".match(/(\\w)=(\\w)/);return m[1].toUpperCase()
                 }""")).isEqualTo("K");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testLiteralDomainWrites(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                function g(x: 1 | 2): int {
+                  switch (x) {
+                    case 1:
+                      return 1;
+                    case 2:
+                      return 2;
+                  }
+                }
+                function f() {
+                  const c = 3;
+                  return g(c);
+                }""");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x: "a" | "b" = `x`;
+                  return JSON.stringify(x);
+                }""");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x: 1 | 2 = 2;
+                  x += 1;
+                  switch (x) {
+                    case 1:
+                      return "a";
+                    case 2:
+                      return "b";
+                  }
+                }""");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x: 1 | 2 = 2;
+                  x++;
+                  switch (x) {
+                    case 1:
+                      return "a";
+                    case 2:
+                      return "b";
+                  }
+                }""");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x: 1 | 2 = 2;
+                  [x] = [3];
+                  switch (x) {
+                    case 1:
+                      return "a";
+                    case 2:
+                      return "b";
+                  }
+                }""");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x: 1 | 2 = 2;
+                  ({ x } = { x: 3 });
+                  switch (x) {
+                    case 1:
+                      return "a";
+                    case 2:
+                      return "b";
+                  }
+                }""");
     }
 
     @ParameterizedTest
@@ -2942,6 +3167,89 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
                   const t: [string, int] = ["a", 1];
                   return t.slice(1)[0] as int
                 }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testTupleLengthChecks(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x: [int] = [1, 2];
+                  return x.length;
+                }""");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x: [int, int] = [1];
+                  return x.length;
+                }""");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x: [int, int] = [1, 2];
+                  x[3] = 5;
+                  return x.length;
+                }""");
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                function f() {
+                  let x: [int, int] = [1, 2];
+                  x.pop();
+                  return x[1] + 1;
+                }""")).isInstanceOf(JsRangeError.class);
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let pair: [int, int] = [1, 2];
+                  const end = 2;
+                  pair[end] = 5;
+                  return pair.length;
+                }""", "Tuple index out of bounds");
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                function f() {
+                  let pair: [int, int] = [1, 2];
+                  let k = 1;
+                  pair.pop();
+                  return pair[k] + 1;
+                }""")).isInstanceOf(JsRangeError.class).hasMessageContaining("index 1");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testTupleRestPositions(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x: [int, ...number[]] = [1, 5];
+                  return x[1] / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x = [5] satisfies [...number[]];
+                  return x[0] / 2;
+                }""")).isEqualTo(2.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x = [1, 5] satisfies [int, ...string[], number];
+                  return x[1] / 2;
+                }""")).isEqualTo(2.5D);
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x = [1, "x"] satisfies [int, ...int[]];
+                  return JSON.stringify(x);
+                }""");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x = [1, 5] satisfies [int, ...string[], boolean];
+                  return JSON.stringify(x);
+                }""");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let a: [int, int] = [1, 2];
+                  let x = a satisfies [int];
+                  return JSON.stringify(x);
+                }""");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let a: [int, string] = [1, "x"];
+                  let x = a satisfies [string, int];
+                  return JSON.stringify(x);
+                }""");
     }
 
     @ParameterizedTest

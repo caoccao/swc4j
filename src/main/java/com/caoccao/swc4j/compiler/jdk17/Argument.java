@@ -28,8 +28,13 @@ import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
  * @param expr the expression without parentheses, or null if only the type is known
  * @param type the type descriptor, {@link CodeBuilder#TYPE_NULL}, {@link #TYPE_UNDEFINED} or
  *             {@link #TYPE_FUNCTION}
+ * @param undefinedOnly true if a null argument can only mean undefined
  */
-public record Argument(ISwc4jAstExpr expr, String type) {
+public record Argument(ISwc4jAstExpr expr, String type, boolean undefinedOnly) {
+    public Argument(ISwc4jAstExpr expr, String type) {
+        this(expr, type, false);
+    }
+
     /**
      * The type of a function literal or the name of a function, which gets its type from the parameter.
      */

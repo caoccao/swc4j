@@ -400,7 +400,8 @@ public final class ClassCollector {
     private void collectMembers(List<ClassInfo> classInfos, List<PendingMember> pendingMembers)
             throws Swc4jByteCodeCompilerException {
         // The declaration of a parent can follow
-        classInfos.forEach(classInfo -> classInfo.clazz.getTypeParams().ifPresent(
+        classInfos.stream().filter(info -> info.typeInfo.getTypeParams().isEmpty())
+                .forEach(classInfo -> classInfo.clazz.getTypeParams().ifPresent(
                 typeParams -> classInfo.typeInfo.getTypeParams().addAll(typeParams.getParams())));
         for (ClassInfo classInfo : classInfos) {
             inClass(classInfo, () -> collectParents(classInfo));
@@ -536,7 +537,8 @@ public final class ClassCollector {
             HeritageUtils.checkTypeArguments(compiler, superClassExpr, superTypeInfo, classInfo.clazz.getSuperTypeParams()
                     .map(Swc4jAstTsTypeParamInstantiation::getParams).orElse(List.of()));
             typeInfo.setParentTypeArguments(superTypeInfo.getInternalName(),
-                    compiler.getTypeResolver().toTypeArguments(classInfo.clazz.getSuperTypeParams()));
+                    HeritageUtils.complete(compiler, superClassExpr, superTypeInfo,
+                            compiler.getTypeResolver().toTypeArguments(classInfo.clazz.getSuperTypeParams())));
         }
         for (Swc4jAstTsExprWithTypeArgs implementsExpr : classInfo.clazz.getImplements()) {
             JavaTypeInfo interfaceTypeInfo = resolveParentTypeInfo(implementsExpr.getExpr());

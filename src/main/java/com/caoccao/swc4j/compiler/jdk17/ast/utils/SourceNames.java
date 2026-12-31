@@ -27,6 +27,9 @@ import java.lang.annotation.Target;
 @Retention(RetentionPolicy.RUNTIME)
 @Target(ElementType.TYPE)
 public @interface SourceNames {
+    /** Each entry identifies a nullable parameter by JVM method name, descriptor and zero-based position. */
+    String[] nullableParameters() default {};
+
     /**
      * Get the methods.
      *

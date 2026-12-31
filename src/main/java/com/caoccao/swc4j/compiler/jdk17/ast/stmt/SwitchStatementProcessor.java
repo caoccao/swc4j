@@ -16,6 +16,7 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
+import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNull;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
@@ -170,11 +171,18 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
         CompilationContext context = compiler.getMemory().getCompilationContext();
         LocalVariableTable localVariableTable = context.getLocalVariableTable();
         List<String> labelNames = context.popPendingLabelNames();
-        String discriminantType =
-                compiler.getExpressionProcessor().generateValue(code, classWriter, switchStmt.getDiscriminant(), null);
+        boolean entered = TypeGuardUtils.enterOperands(compiler, switchStmt.getDiscriminant());
+        String discriminantType;
+        GenericTypeInfo.ElementType discriminant;
+        try {
+            discriminantType = compiler.getExpressionProcessor().generateValue(code, classWriter, switchStmt.getDiscriminant(), null);
+            discriminant = compiler.getTypeResolver().inferElementType(switchStmt.getDiscriminant());
+        } finally {
+            if (entered) {
+                TypeGuardUtils.exit(compiler);
+            }
+        }
         String type = TypeConversionUtils.getPrimitiveType(discriminantType);
-        GenericTypeInfo.ElementType discriminant =
-                compiler.getTypeResolver().inferElementType(switchStmt.getDiscriminant());
         List<Swc4jAstSwitchCase> cases = switchStmt.getCases();
         Map<Object, Integer> labels = analyzeLabels(switchStmt, type);
         int defaultIndex = -1;
@@ -487,11 +495,30 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
      */
     private Object getLabel(ISwc4jAstExpr testExpr, String type) throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr expr = AstUtils.stripParentheses(testExpr);
+        var context = compiler.getMemory().getCompilationContext();
+        Set<String> visited = new HashSet<>();
+        while (expr instanceof Swc4jAstIdent ident && visited.add(ident.getSym())
+                && context.getInferredType(ident.getSym(), null) != null
+                && context.getVariableDetails(ident.getSym()).constantExpr() != null) {
+            expr = AstUtils.stripParentheses(context.getVariableDetails(ident.getSym()).constantExpr());
+        }
         if (expr instanceof Swc4jAstNull || compiler.getTypeResolver().isUndefined(expr)) {
             return NULL_LABEL;
         }
         EnumMember enumMember = getEnumMember(expr);
         Object constant = enumMember != null ? null : LiteralUtils.getConstant(compiler, expr);
+        if (constant != null && ValueConversionUtils.getEnumValueType(compiler, type) != null) {
+            var info = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(TypeConversionUtils.descriptorToInternalName(type));
+            for (var entry : info.getEnumValues().entrySet()) {
+                Object value = entry.getValue() instanceof Integer i ? BigDecimal.valueOf(i).stripTrailingZeros() : entry.getValue();
+                if (constant.equals(value)) {
+                    return info.getEnumMemberOrdinal(entry.getKey());
+                }
+            }
+        }
+        if (ConstantJavaType.ABBR_CHARACTER.equals(type) && constant instanceof String text && text.length() == 1) {
+            return (int) text.charAt(0);
+        }
         if (constant instanceof BigDecimal number && TypeConversionUtils.isNumericPrimitive(type)) {
             return getNumericLabel(number, type);
         }

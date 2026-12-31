@@ -306,8 +306,8 @@ public final class DefaultJsonProvider implements JsonProvider {
         if (space == null) {
             return null;
         }
-        if (space instanceof Number number) {
-            int count = Math.max(0, Math.min(10, number.intValue()));
+        if (space instanceof Number number && !(space instanceof BigInteger)) {
+            int count = Math.max(0, Math.min(10, (int) number.doubleValue()));
             if (count == 0) {
                 return null;
             }
@@ -333,7 +333,7 @@ public final class DefaultJsonProvider implements JsonProvider {
         }
         Set<String> names = new LinkedHashSet<>();
         for (Object item : list) {
-            if (item instanceof String || item instanceof Number || item instanceof Character
+            if (item instanceof String || item instanceof Number && !(item instanceof BigInteger) || item instanceof Character
                     || item instanceof EnumValue) {
                 names.add(ObjectApiUtils.toText(item));
             }
@@ -403,11 +403,12 @@ public final class DefaultJsonProvider implements JsonProvider {
     @SuppressWarnings("unchecked")
     @Override
     public String stringify(Object value, Object replacer, Object space) {
-        Writer writer = new Writer(resolveIndent(space),
+        replacer = ObjectApiUtils.unwrap(replacer);
+        Writer writer = new Writer(resolveIndent(ObjectApiUtils.toValue(space)),
                 replacer instanceof BiFunction<?, ?, ?> ? (BiFunction<String, Object, Object>) replacer : null,
                 replacer instanceof BiFunction<?, ?, ?> ? null : resolveNames(replacer));
         Object result = writer.transform("", value);
-        if (result == JsonUtils.UNDEFINED) {
+        if (result == JsonUtils.UNDEFINED || FunctionApiUtils.isFunction(result)) {
             return "undefined";
         }
         writer.writeValue(result, "", 0);
@@ -471,9 +472,10 @@ public final class DefaultJsonProvider implements JsonProvider {
         private Object transform(String key, Object value) {
             Object result = ObjectApiUtils.unwrap(value);
             result = result instanceof EnumValue enumValue ? enumValue.getEnumValue() : result;
-            if (!isPrimitive(result) && !(result instanceof Collection<?>) && !result.getClass().isArray()
+            if (!isPrimitive(result) && !result.getClass().isArray()
                     && !FunctionApiUtils.isFunction(result)) {
-                Object method = ObjectApiUtils.getMember(result, METHOD_TO_JSON);
+                Object method = result instanceof Collection<?> ? ObjectApiUtils.getCollectionMethod(result, METHOD_TO_JSON)
+                        : ObjectApiUtils.getMember(result, METHOD_TO_JSON);
                 if (FunctionApiUtils.isFunction(method)) {
                     result = FunctionApiUtils.call(method, new Object[]{key});
                 }
@@ -521,11 +523,12 @@ public final class DefaultJsonProvider implements JsonProvider {
             for (String name : names == null ? keys.keySet() : names) {
                 Object key = keys.getOrDefault(name, name);
                 // A getter or a replacer can delete a member. A list of names can also contain an accessor.
-                if (names == null ? !ObjectApiUtils.hasOwnMember(object, key) : !ObjectApiUtils.hasMember(key, object)) {
+                boolean present = names == null ? ObjectApiUtils.hasOwnMember(object, key) : ObjectApiUtils.hasMember(key, object);
+                Object value = present ? transform(name, ObjectApiUtils.getMember(object, key))
+                        : replacer == null ? JsonUtils.UNDEFINED : transform(name, null);
+                if (!present && value == null) {
                     continue;
                 }
-                Object value = transform(name, ObjectApiUtils.getMember(object, key));
-                // JSON has no functions
                 if (value == JsonUtils.UNDEFINED || FunctionApiUtils.isFunction(value)) {
                     continue;
                 }

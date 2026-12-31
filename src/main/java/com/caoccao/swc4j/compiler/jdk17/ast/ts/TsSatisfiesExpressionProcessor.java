@@ -17,6 +17,7 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.ts;
 
 import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstCondExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstFnExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstTsSatisfiesExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
@@ -61,7 +62,10 @@ public final class TsSatisfiesExpressionProcessor extends BaseAstProcessor<Swc4j
         }
         boolean isTyped = returnTypeInfo != null
                 && !ConstantJavaType.LJAVA_LANG_OBJECT.equals(TypeConversionUtils.getReturnDescriptor(returnTypeInfo));
-        if (!LiteralUtils.isContextual(expr)
+        if (AstUtils.stripParentheses(expr) instanceof Swc4jAstCondExpr) {
+            var type = inferElementType(satisfiesExpr);
+            compiler.getExpressionProcessor().generateValue(code, classWriter, expr, type.type(), type.genericTypeInfo());
+        } else if (!LiteralUtils.isContextual(expr)
                 || isTyped && !compiler.getObjectLiteralProcessor().isInstanceType(inferElementType(satisfiesExpr).type())) {
             compiler.getExpressionProcessor().generate(code, classWriter, expr, returnTypeInfo);
         } else {
@@ -80,6 +84,10 @@ public final class TsSatisfiesExpressionProcessor extends BaseAstProcessor<Swc4j
     public GenericTypeInfo.ElementType inferElementType(Swc4jAstTsSatisfiesExpr satisfiesExpr)
             throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr expr = AstUtils.stripParentheses(satisfiesExpr.getExpr());
+        if (expr instanceof Swc4jAstCondExpr conditional
+                && LiteralUtils.isContextual(conditional.getCons()) && LiteralUtils.isContextual(conditional.getAlt())) {
+            return compiler.getTypeResolver().toValueType(satisfiesExpr.getTypeAnn());
+        }
         if (!LiteralUtils.isContextual(expr)) {
             return compiler.getTypeResolver().inferElementType(expr);
         }

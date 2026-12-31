@@ -22,6 +22,7 @@ import com.caoccao.swc4j.ast.enums.Swc4jAstBigIntSign;
 import com.caoccao.swc4j.ast.enums.Swc4jAstUnaryOp;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstOptChainExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstUnaryExpr;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBigInt;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNumber;
@@ -40,6 +41,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConditionUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueLocation;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
@@ -47,6 +49,8 @@ import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * The type Unary expression processor.
@@ -94,7 +98,8 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
             throws Swc4jByteCodeCompilerException {
         var cp = classWriter.getConstantPool();
         ISwc4jAstExpr arg = AstUtils.stripParentheses(unaryExpr.getArg());
-        if (arg instanceof Swc4jAstMemberExpr memberExpr && !(memberExpr.getProp() instanceof Swc4jAstPrivateName)
+        var chain = arg instanceof Swc4jAstOptChainExpr optional ? optional : null;
+        if ((chain == null ? arg : chain.getBase()) instanceof Swc4jAstMemberExpr memberExpr && !(memberExpr.getProp() instanceof Swc4jAstPrivateName)
                 && ValueLocation.getClassReference(compiler, memberExpr.getObj()) == null) {
             GenericTypeInfo.ElementType elementType =
                     compiler.getTypeResolver().inferElementType(memberExpr.getObj());
@@ -115,8 +120,17 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
                     ? TypeConversionUtils.descriptorToInternalName(objType) : null;
             boolean isIndexed = owner != null && (compiler.getMemberResolver().findIndexTypeInfo(owner) != null
                     || compiler.getMemberResolver().findProperty(owner, JavaTypeInfo.INDEX_PROPERTY) != null);
+            if (isIndexed && name != null && compiler.getMemberResolver().findProperty(owner, name) != null
+                    && !compiler.getTypeResolver().getOptionalMembers(elementType).contains(name)) {
+                throw new Swc4jByteCodeCompilerException(getSourceCode(), unaryExpr, "Cannot delete required property " + name);
+            }
             if (isMap || isList || isIndexed || ConstantJavaType.LJAVA_LANG_OBJECT.equals(objType)) {
-                compiler.getExpressionProcessor().generateValue(code, classWriter, memberExpr.getObj(), objType);
+                List<Integer> skipped = new ArrayList<>();
+                if (chain == null) {
+                    compiler.getExpressionProcessor().generateValue(code, classWriter, memberExpr.getObj(), objType);
+                } else {
+                    compiler.getOptionalChainExpressionProcessor().generateDeleteReceiver(code, classWriter, chain, memberExpr, skipped);
+                }
                 GenericTypeInfo genericTypeInfo = elementType.genericTypeInfo();
                 if (keyExpr == null) {
                     code.ldc(cp.addString(name));
@@ -134,6 +148,13 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
                 } else {
                     code.invokestatic(cp.addMethodRef(
                             OBJECT_API_UTILS, "deleteMember", "(Ljava/lang/Object;Ljava/lang/Object;)Z"));
+                }
+                if (!skipped.isEmpty()) {
+                    var end = CodeGeneratorUtils.generateGoto(code);
+                    CodeGeneratorUtils.patchBranches(code, skipped);
+                    code.pop();
+                    code.iconst(1);
+                    CodeGeneratorUtils.patchBranches(code, end);
                 }
                 return;
             }
@@ -216,6 +237,10 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
             generateOperand(code, classWriter, unaryExpr);
             code.invokestatic(classWriter.getConstantPool().addMethodRef(
                     NUMBER_API_UTILS, "plus", "(Ljava/lang/Object;)Ljava/lang/Object;"));
+            return;
+        }
+        if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(argType)) {
+            generateOperand(code, classWriter, unaryExpr);
             return;
         }
         if (argType == null || !TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(argType))) {

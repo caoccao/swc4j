@@ -94,7 +94,7 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
      */
     private static boolean isCalculation(Swc4jAstBinaryOp op) {
         return switch (op) {
-            case In, InstanceOf, LogicalAnd, LogicalOr, NullishCoalescing -> false;
+            case In, InstanceOf -> false;
             default -> true;
         };
     }
@@ -511,6 +511,17 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
      * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public GenericTypeInfo.ElementType inferElementType(Swc4jAstBinExpr binExpr) throws Swc4jByteCodeCompilerException {
+        boolean entered = TypeGuardUtils.enterOperands(compiler, binExpr.getLeft(), binExpr.getRight());
+        try {
+            return inferOperandType(binExpr);
+        } finally {
+            if (entered) {
+                TypeGuardUtils.exit(compiler);
+            }
+        }
+    }
+
+    private GenericTypeInfo.ElementType inferOperandType(Swc4jAstBinExpr binExpr) throws Swc4jByteCodeCompilerException {
         TypeResolver typeResolver = compiler.getTypeResolver();
         switch (binExpr.getOp()) {
             case EqEq, EqEqEq, NotEq, NotEqEq, Lt, LtEq, Gt, GtEq, InstanceOf, In -> {
@@ -534,15 +545,8 @@ public final class BinaryExpressionProcessor extends BaseAstProcessor<Swc4jAstBi
                         && !TypeConversionUtils.isPrimitiveType(String.valueOf(type.type())) ? leftType : type;
             }
             default -> {
-                boolean isEntered = TypeGuardUtils.enterOperands(compiler, binExpr.getLeft(), binExpr.getRight());
-                try {
-                    return new GenericTypeInfo.ElementType(ArithmeticUtils.getResultType(
-                            compiler, binExpr.getOp(), binExpr.getLeft(), binExpr.getRight()), null);
-                } finally {
-                    if (isEntered) {
-                        TypeGuardUtils.exit(compiler);
-                    }
-                }
+                return new GenericTypeInfo.ElementType(ArithmeticUtils.getResultType(
+                        compiler, binExpr.getOp(), binExpr.getLeft(), binExpr.getRight()), null);
             }
         }
     }

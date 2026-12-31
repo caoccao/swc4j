@@ -20,6 +20,7 @@ import com.caoccao.swc4j.ast.clazz.Swc4jAstGetterProp;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstKeyValueProp;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstMethodProp;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstSetterProp;
+import com.caoccao.swc4j.ast.expr.Swc4jAstCondExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
@@ -33,6 +34,7 @@ import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.Argument;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
+import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -70,11 +72,7 @@ public final class LiteralTypeUtils {
         if (literals == null) {
             return;
         }
-        Object constant = LiteralUtils.getConstant(innerExpr);
-        if (constant == null && innerExpr instanceof Swc4jAstMemberExpr
-                && LiteralUtils.getConstant(compiler, innerExpr) instanceof GenericTypeInfo.EnumMember enumMember) {
-            constant = enumMember;
-        }
+        Object constant = LiteralUtils.getConstant(compiler, innerExpr);
         if (constant != null && !isContained(compiler, literals, constant)) {
             throw new Swc4jByteCodeCompilerException(compiler.getMemory().getScopedSourceCode().getSourceCode(), expr,
                     "The value " + AstUtils.getSourceText(compiler, innerExpr) + " is not one of the values "
@@ -128,30 +126,24 @@ public final class LiteralTypeUtils {
      * @return the type, whose elements and members cannot change
      */
     public static GenericTypeInfo.ElementType getConstantType(
-            ByteCodeCompiler compiler, ISwc4jAstExpr expr, GenericTypeInfo.ElementType type) {
+            ByteCodeCompiler compiler, ISwc4jAstExpr expr, GenericTypeInfo.ElementType type) throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
         Object constant = LiteralUtils.getConstant(innerExpr);
         if (constant != null) {
             return type.withTypeInfo(GenericTypeInfo.ofLiterals(Set.of(constant)));
         }
         GenericTypeInfo typeInfo = type.genericTypeInfo();
-        if (innerExpr instanceof Swc4jAstArrayLit && typeInfo == null) {
-            // The type of integers is not known, but the list is read-only
-            return type.withTypeInfo(GenericTypeInfo.ofArray(GenericTypeInfo.ElementType.OBJECT).asReadonly());
-        }
-        if (innerExpr instanceof Swc4jAstArrayLit arrayLit && typeInfo.isArray()) {
-            type = type.withTypeInfo(typeInfo.asReadonly());
-            Set<Object> values = new HashSet<>();
-            for (Optional<Swc4jAstExprOrSpread> elem : arrayLit.getElems()) {
-                Object value = elem.isEmpty() || elem.get().getSpread().isPresent()
-                        ? null : LiteralUtils.getConstant(elem.get().getExpr());
-                if (value == null) {
-                    return type;
+        if (innerExpr instanceof Swc4jAstArrayLit arrayLit) {
+            List<GenericTypeInfo.ElementType> types = new ArrayList<>();
+            for (Element element : getElements(compiler, arrayLit.getElems())) {
+                if (element.isRepeated) {
+                    return type.withTypeInfo((typeInfo == null ? GenericTypeInfo.ofArray(element.type) : typeInfo).asReadonly());
                 }
-                values.add(value);
+                var item = element.expr == null ? element.type : getConstantType(compiler, element.expr,
+                        compiler.getTypeResolver().inferElementType(element.expr));
+                types.add(item.type() == null ? GenericTypeInfo.ElementType.OBJECT : item);
             }
-            return values.isEmpty() ? type : type.withTypeInfo(GenericTypeInfo.ofArray(
-                    typeInfo.getElementType().withTypeInfo(GenericTypeInfo.ofLiterals(values))).asReadonly());
+            return type.withTypeInfo(GenericTypeInfo.ofTuple(types).withLength(types.size(), -1).asReadonly());
         }
         if (innerExpr instanceof Swc4jAstObjectLit objectLit && typeInfo != null && typeInfo.getMembers() != null) {
             Map<String, GenericTypeInfo.ElementType> members = new LinkedHashMap<>(typeInfo.getMembers());
@@ -281,8 +273,10 @@ public final class LiteralTypeUtils {
         }
         if (innerExpr instanceof Swc4jAstObjectLit objectLit
                 && compiler.getObjectLiteralProcessor().isInstanceType(declaredType.type())
-                && objectLit.getProps().stream().anyMatch(prop -> prop instanceof Swc4jAstMethodProp
-                || prop instanceof Swc4jAstGetterProp || prop instanceof Swc4jAstSetterProp)) {
+                && (compiler.getMemberResolver().findProperty(TypeConversionUtils.descriptorToInternalName(declaredType.type()),
+                JavaTypeInfo.INDEX_PROPERTY) != null
+                || objectLit.getProps().stream().anyMatch(prop -> prop instanceof Swc4jAstMethodProp
+                || prop instanceof Swc4jAstGetterProp || prop instanceof Swc4jAstSetterProp))) {
             // Only an instance of the interface can have methods and accessors
             return declaredType;
         }
@@ -376,6 +370,9 @@ public final class LiteralTypeUtils {
             throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
         GenericTypeInfo typeInfo = type.genericTypeInfo();
+        if (innerExpr instanceof Swc4jAstCondExpr conditional) {
+            return isFitting(compiler, conditional.getCons(), type) && isFitting(compiler, conditional.getAlt(), type);
+        }
         if (innerExpr instanceof Swc4jAstNull || compiler.getTypeResolver().isUndefined(innerExpr)) {
             return !TypeConversionUtils.isPrimitiveType(type.type());
         }
@@ -432,8 +429,8 @@ public final class LiteralTypeUtils {
         if (!typeInfo.isPossibleLength(minCount, isKnownLength ? minCount : Integer.MAX_VALUE)) {
             return false;
         }
+        typeInfo = typeInfo.forLength(isKnownLength ? minCount : -1);
         for (int i = 0; i < elements.size(); i++) {
-            // The position of the elements after a list is not known
             GenericTypeInfo.ElementType elementType =
                     i < repeatedIndex ? typeInfo.getElementType(i) : typeInfo.getElementType();
             if (elementType != null && !isFittingElement(compiler, elements.get(i), elementType)) {
@@ -494,6 +491,30 @@ public final class LiteralTypeUtils {
             GenericTypeInfo.ElementType type,
             GenericTypeInfo.ElementType targetType,
             Set<List<GenericTypeInfo.ElementType>> comparedTypes) {
+        if (type.isKind(GenericTypeInfo.Kind.TUPLE) && targetType.isKind(GenericTypeInfo.Kind.TUPLE)) {
+            var source = type.genericTypeInfo();
+            var target = targetType.genericTypeInfo();
+            int min = source.getRequiredParameterCount();
+            int max = source.hasRest() ? Integer.MAX_VALUE : source.getElementTypes().size();
+            if (min >= 0 && (!target.isPossibleLength(min, min) || !target.isPossibleLength(max, max))) {
+                return false;
+            }
+            if (!comparedTypes.add(List.of(type, targetType))) {
+                return true;
+            }
+            int limit = Math.min(max, source.getElementTypes().size() + target.getElementTypes().size());
+            for (int length = Math.max(0, min); length <= limit; length++) {
+                var left = source.forLength(length);
+                var right = target.forLength(length);
+                for (int i = 0; i < length; i++) {
+                    if (right.getElementType(i) != null && !isFittingType(compiler, left.getElementType(i),
+                            right.getElementType(i), comparedTypes)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
         if (type.type() == null || type.equals(targetType) || !comparedTypes.add(List.of(type, targetType))) {
             return true;
         }

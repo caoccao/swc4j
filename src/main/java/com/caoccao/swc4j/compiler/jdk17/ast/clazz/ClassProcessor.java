@@ -170,6 +170,7 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClassDecl> {
         String internalName = typeInfo.getInternalName();
         ClassWriter classWriter =
                 new ClassWriter(internalName, ClassHierarchyUtils.getSuperClass(compiler, internalName));
+        classWriter.markSourceClass();
         typeInfo.getParentTypeInfos().stream().filter(JavaTypeInfo::isInterface)
                 .map(JavaTypeInfo::getInternalName).forEach(classWriter::addInterface);
         if (clazz.isAbstract()) {

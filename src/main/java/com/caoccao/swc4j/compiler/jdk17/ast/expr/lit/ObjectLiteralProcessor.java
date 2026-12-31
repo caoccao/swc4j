@@ -154,6 +154,28 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         }
     }
 
+    /** Check extra spread values against the index signature before generating the object. */
+    private boolean checkIndexedSpread(Swc4jAstObjectLit literal, Swc4jAstSpreadElement spread, ElementTypes interfaces,
+                                       GenericTypeInfo.ElementType expected, boolean required)
+            throws Swc4jByteCodeCompilerException {
+        var source = compiler.getTypeResolver().inferGenericTypeInfo(spread.getExpr());
+        if (source == null || source.getMembers() == null) {
+            return true;
+        }
+        Set<String> replaced = getReplacedNames(literal, spread);
+        for (var entry : source.getComparedMembers().entrySet()) {
+            String key = entry.getKey();
+            if (!replaced.contains(key) && getMemberType(spread, interfaces, key) == null
+                    && !LiteralTypeUtils.isFittingType(compiler, entry.getValue(), expected)) {
+                if (!required) {
+                    return false;
+                }
+                throw getMismatchException(spread, "Property", key, interfaces.getName(), expected.type(), entry.getValue().type());
+            }
+        }
+        return true;
+    }
+
     /**
      * Check that the type of a key matches the declared one. A numeric literal is a string if there is no declaration.
      */
@@ -170,13 +192,15 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
     }
 
     /**
-     * Check that an object can be spread. The members of a list or a string are not supported.
+     * Check that an object can be spread. Indexed sources contribute their own enumerable keys.
      */
     private void checkSpreadExpression(Swc4jAstSpreadElement spreadElement, GenericTypeInfo genericTypeInfo)
             throws Swc4jByteCodeCompilerException {
         String type = compiler.getTypeResolver().inferTypeFromExpr(spreadElement.getExpr());
         if (type != null && !ArithmeticUtils.isErased(compiler, type)
                 && !ClassHierarchyUtils.isAssignable(compiler, type, ConstantJavaType.LJAVA_UTIL_MAP)
+                && !ConstantJavaType.LJAVA_LANG_STRING.equals(type) && !TypeConversionUtils.isArrayDescriptor(type)
+                && !ClassHierarchyUtils.isAssignable(compiler, type, ConstantJavaType.LJAVA_UTIL_LIST)
                 && !isDeclaredType(type)) {
             throw new Swc4jByteCodeCompilerException(getSourceCode(), spreadElement,
                     "The spread source in an object literal must be a Map, but its type is "
@@ -252,7 +276,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
             MethodInfo getter = entry.getValue().getter();
             accessors.add(getter);
             accessors.add(entry.getValue().setter());
-            if (getter != null && !typeInfo.isOptionalMethod(getter) && !names.contains(entry.getKey())) {
+            if (!JavaTypeInfo.INDEX_PROPERTY.equals(entry.getKey()) && getter != null && !typeInfo.isOptionalMethod(getter) && !names.contains(entry.getKey())) {
                 return entry.getKey();
             }
         }
@@ -285,10 +309,15 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         String keyType = genericTypeInfo == null
                 ? ConstantJavaType.LJAVA_LANG_STRING : genericTypeInfo.getKeyType();
         GenericTypeInfo.ElementType recordValueType = genericTypeInfo == null ? null : genericTypeInfo.getElementType();
-        code.newInstance(cp.addClass(ConstantJavaType.JAVA_UTIL_LINKEDHASHMAP));
+        boolean numeric = keyType != null && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(keyType));
+        String mapClass = numeric ? "com/caoccao/swc4j/compiler/jdk17/ast/utils/NumericRecord" : ConstantJavaType.JAVA_UTIL_LINKEDHASHMAP;
+        code.newInstance(cp.addClass(mapClass));
         code.dup();
-        code.invokespecial(cp.addMethodRef(ConstantJavaType.JAVA_UTIL_LINKEDHASHMAP,
-                ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V));
+        if (numeric) {
+            code.ldc(cp.addClass(TypeConversionUtils.toInternalName(TypeConversionUtils.getWrapperType(keyType))));
+        }
+        code.invokespecial(cp.addMethodRef(mapClass, ConstantJavaMethod.METHOD_INIT,
+                numeric ? "(Ljava/lang/Class;)V" : ConstantJavaDescriptor.__V));
         for (ISwc4jAstPropOrSpread prop : objectLit.getProps()) {
             Set<String> replacedNames = getReplacedNames(objectLit, prop);
             if (prop instanceof Swc4jAstSpreadElement spreadElement) {
@@ -476,7 +505,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
 
     /**
      * Generate an instance of an interface that the program declares. The class of the instance has a public field for
-     * each member of the literal. The instance of an interface with an index signature stands for a map.
+     * each member of the literal. An interface with just an index signature can use a map.
      *
      * @param code        the code builder
      * @param classWriter the class writer
@@ -489,7 +518,8 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
             throws Swc4jByteCodeCompilerException {
         ElementTypes interfaceTypes = ElementTypes.of(targetType);
         GenericTypeInfo.ElementType mapType = getMapType(interfaceTypes);
-        if (mapType != null) {
+        if (mapType != null && !hasFunctionMember(objectLit) && getInterfaceInfos(interfaceTypes).stream()
+                .allMatch(type -> getMemberNames(type).isEmpty())) {
             generate(code, classWriter, objectLit, ReturnTypeInfo.of(
                     getSourceCode(), objectLit, mapType.type(), mapType.genericTypeInfo()));
             compiler.getInterfaceAdapterResolver().generateAdaptation(code, classWriter, objectLit, targetType.type());
@@ -518,6 +548,8 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                 (currentClass == null ? "" : currentClass) + "$Object$");
         JavaTypeInfo typeInfo = new JavaTypeInfo(className, "", className);
         typeInfo.setDeclaredInTypeScript(true);
+        var mapType = getMapType(interfaceTypes);
+        typeInfo.setIndexTypeInfo(mapType == null ? null : mapType.genericTypeInfo());
         compiler.getMemory().getScopedJavaTypeRegistry().registerClass(className, typeInfo);
         ClassWriter instanceWriter = new ClassWriter(className, ConstantJavaType.JAVA_LANG_OBJECT);
         instanceWriter.setAccessFlags(INSTANCE_ACCESS_FLAGS);
@@ -560,7 +592,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
             generateAccessors(instanceWriter, objectLit, typeInfo, members);
             new BridgeMethodProcessor(compiler).generate(
                     instanceWriter, objectLit, false, assertedLiterals.contains(objectLit), typeInfo);
-            if (hasSpreadElement(objectLit)) {
+            if (needsMemberOrder(objectLit, typeInfo)) {
                 // The object also has the members of the spread object that the interface does not declare
                 MethodGenerationUtils.generateIndexedMembers(compiler, instanceWriter, objectLit);
             }
@@ -590,7 +622,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         // The functions of a literal see the interface, so they also work for a copy of the object
         GenericTypeInfo.ElementType thisType = interfaceTypes.types.size() == 1 ? interfaceTypes.types.get(0)
                 : new GenericTypeInfo.ElementType("L" + className + ";", null);
-        boolean hasSpreadElement = hasSpreadElement(objectLit);
+        boolean hasSpreadElement = needsMemberOrder(objectLit, typeInfo);
         code.newInstance(cp.addClass(className));
         code.dup();
         code.invokespecial(cp.addMethodRef(
@@ -604,6 +636,24 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                 Set<String> replacedNames = getReplacedNames(objectLit, prop);
                 generateSpread(code, classWriter, spreadElement, typeInfo, instanceSlot, propMembers.stream()
                         .filter(propMember -> !replacedNames.contains(propMember.name)).toList(), members);
+                continue;
+            }
+            if (propMembers.isEmpty()) {
+                GenericTypeInfo index = typeInfo.getIndexTypeInfo();
+                code.aload(instanceSlot);
+                ISwc4jAstExpr value;
+                if (prop instanceof Swc4jAstKeyValueProp pair) {
+                    generateKey(code, classWriter, pair.getKey(), false, index.getKeyType());
+                    value = pair.getValue();
+                } else {
+                    Swc4jAstIdent ident = (Swc4jAstIdent) prop;
+                    checkKey(ident, ident.getSym(), ConstantJavaType.LJAVA_LANG_STRING, index.getKeyType());
+                    code.ldc(cp.addString(ident.getSym()));
+                    value = ident;
+                }
+                compiler.getExpressionProcessor().generateElement(code, classWriter, value, index.getElementType());
+                code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "setMember",
+                        "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V"));
                 continue;
             }
             InstanceMember member = propMembers.get(0);
@@ -833,8 +883,14 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         }
         code.aload(instanceSlot);
         code.aload(membersSlot);
+        GenericTypeInfo index = typeInfo.getIndexTypeInfo();
+        if (index == null) {
+            code.aconst_null();
+        } else {
+            code.ldc(cp.addClass(TypeConversionUtils.toInternalName(index.getElementType().getBoxedType())));
+        }
         code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "addMembers",
-                "(Lcom/caoccao/swc4j/compiler/jdk17/ast/utils/IndexedValue;Ljava/util/Map;)V"));
+                "(Lcom/caoccao/swc4j/compiler/jdk17/ast/utils/IndexedValue;Ljava/util/Map;Ljava/lang/Class;)V"));
     }
 
     /**
@@ -847,14 +903,34 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
             throws Swc4jByteCodeCompilerException {
         List<InstanceMember> members = new ArrayList<>();
         String interfaceName = interfaceTypes.getName();
+        GenericTypeInfo.ElementType mapType = getMapType(interfaceTypes);
         for (ISwc4jAstPropOrSpread prop : objectLit.getProps()) {
             if (prop instanceof Swc4jAstSpreadElement spreadElement) {
+                if (mapType != null && !checkIndexedSpread(objectLit, spreadElement, interfaceTypes,
+                        mapType.genericTypeInfo().getElementType(), isRequired)) {
+                    return null;
+                }
                 addSpreadMembers(spreadElement, interfaceTypes, members);
                 continue;
             }
             String name = AstUtils.extractMemberName(prop);
             GenericTypeInfo.ElementType type = name == null ? null : getMemberType(prop, interfaceTypes, name);
-            if (type == null) {
+            if (type == null && mapType != null) {
+                type = mapType.genericTypeInfo().getElementType();
+                if (prop instanceof Swc4jAstKeyValueProp || prop instanceof Swc4jAstIdent) {
+                    // Index entries must remain deletable even when the initializer uses a constant key.
+                    ISwc4jAstExpr value = prop instanceof Swc4jAstKeyValueProp pair ? pair.getValue() : (Swc4jAstIdent) prop;
+                    if (!isConvertibleValue(value, type)) {
+                        if (!isRequired) {
+                            return null;
+                        }
+                        throw getMismatchException(value, "Property", name, interfaceName, type.type(),
+                                compiler.getTypeResolver().inferTypeFromExpr(value));
+                    }
+                    continue;
+                }
+            }
+            if (type == null || name == null) {
                 if (!isRequired) {
                     return null;
                 }
@@ -926,26 +1002,23 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
      * @return the type or null if the interface has no index signature
      */
     private GenericTypeInfo.ElementType getMapType(ElementTypes interfaceTypes) throws Swc4jByteCodeCompilerException {
-        MemberResolver.ResolvedProperty indexProperty = null;
+        MemberResolver resolver = compiler.getMemberResolver();
         for (GenericTypeInfo.ElementType type : interfaceTypes.types) {
-            indexProperty = indexProperty != null ? indexProperty : compiler.getMemberResolver().findProperty(
-                    TypeConversionUtils.descriptorToInternalName(type.type()), JavaTypeInfo.INDEX_PROPERTY);
-        }
-        if (indexProperty == null) {
-            return null;
-        }
-        MethodInfo getter = indexProperty.propertyInfo().getter();
-        Map<String, GenericTypeInfo.ElementType> memberTypes = new LinkedHashMap<>();
-        for (JavaTypeInfo interfaceInfo : getInterfaceInfos(interfaceTypes)) {
-            for (String name : getMemberNames(interfaceInfo)) {
-                if (!JavaTypeInfo.INDEX_PROPERTY.equals(name)) {
-                    memberTypes.put(name, getMemberType(null, interfaceTypes, name));
-                }
+            var property = resolver.findProperty(TypeConversionUtils.descriptorToInternalName(type.type()), JavaTypeInfo.INDEX_PROPERTY);
+            if (property != null) {
+                MethodInfo getter = property.propertyInfo().getter();
+                var valueType = getter.getReturnElementType().substitute(resolver.getTypeArguments(type, property.owner()));
+                return new GenericTypeInfo.ElementType(ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP,
+                        GenericTypeInfo.ofRecord(ScoreUtils.parseParameterDescriptors(getter.descriptor()).get(0), valueType));
             }
         }
-        return new GenericTypeInfo.ElementType(ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP, memberTypes.isEmpty()
-                ? GenericTypeInfo.ofRecord(ScoreUtils.parseParameterDescriptors(getter.descriptor()).get(0),
-                getter.getReturnElementType()) : GenericTypeInfo.ofObject(memberTypes, () -> memberTypes));
+        return null;
+    }
+
+    private boolean needsMemberOrder(Swc4jAstObjectLit literal, JavaTypeInfo typeInfo) {
+        return hasSpreadElement(literal) || typeInfo.getIndexTypeInfo() != null
+                || typeInfo.getParentTypeInfos().stream().anyMatch(parent -> !compiler.getTypeResolver()
+                .getOptionalMembers(new GenericTypeInfo.ElementType("L" + parent.getInternalName() + ";", null)).isEmpty());
     }
 
     private Set<String> getMemberNames(JavaTypeInfo interfaceInfo) {
@@ -962,6 +1035,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                 names.add(name);
             }
         });
+        names.remove(JavaTypeInfo.INDEX_PROPERTY);
         return names;
     }
 
@@ -1219,7 +1293,7 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
             return false;
         }
         ElementTypes interfaceTypes = ElementTypes.of(type);
-        return getMapType(interfaceTypes) != null || getInstanceMembers(objectLit, interfaceTypes, false) != null;
+        return getInstanceMembers(objectLit, interfaceTypes, false) != null;
     }
 
     /**

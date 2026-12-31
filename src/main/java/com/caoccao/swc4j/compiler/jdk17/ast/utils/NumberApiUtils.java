@@ -160,6 +160,14 @@ public final class NumberApiUtils {
         return rank == RANK_LONG ? (Object) (long) value : value;
     }
 
+    /** Only integral Java numbers may participate in BigInt operations. */
+    private static void checkPair(Number left, Number right) {
+        if (left instanceof BigInteger && (right instanceof Double || right instanceof Float)
+                || right instanceof BigInteger && (left instanceof Double || left instanceof Float)) {
+            throw FunctionApiUtils.getTypeError("Cannot mix BigInt and floating-point values");
+        }
+    }
+
     /**
      * Check the number of bits of a result before it is calculated, because the memory is limited.
      */
@@ -384,6 +392,7 @@ public final class NumberApiUtils {
     public static Object power(Object left, Object right) {
         Number leftNumber = toNumber(left);
         Number rightNumber = toNumber(right);
+        checkPair(leftNumber, rightNumber);
         return leftNumber instanceof BigInteger leftValue ? power(leftValue, rightNumber)
                 : (Object) Math.pow(leftNumber.doubleValue(), rightNumber.doubleValue());
     }
@@ -396,7 +405,11 @@ public final class NumberApiUtils {
      * @return the power
      */
     public static BigInteger power(BigInteger base, Object exponent) {
-        BigInteger count = toCount(exponent);
+        return power(base, toCount(exponent), MAX_BIG_INTEGER_SIZE);
+    }
+
+    /** Bound the magnitude of the result and each intermediate product. */
+    static BigInteger power(BigInteger base, BigInteger count, int maxBits) {
         if (count.signum() < 0) {
             throw ErrorApiUtils.getUnchecked(new JsRangeError("Exponent must be non-negative"));
         }
@@ -404,8 +417,35 @@ public final class NumberApiUtils {
             // 0, 1 and -1 have a power for each exponent
             return count.signum() == 0 || base.signum() < 0 && !count.testBit(0) ? BigInteger.ONE : base;
         }
-        checkSize(count.multiply(BigInteger.valueOf(base.abs().bitLength() - 1L)));
-        return base.pow(count.intValue());
+        int bits = base.abs().bitLength();
+        // The magnitude needs at least (bits - 1) * count + 1 bits, with equality for powers of two.
+        if (count.compareTo(BigInteger.valueOf((maxBits - 1L) / (bits - 1))) > 0) {
+            throw ErrorApiUtils.getUnchecked(new JsRangeError("Maximum BigInt size exceeded"));
+        }
+        int exponent = count.intValue();
+        if ((long) bits * exponent <= maxBits || base.abs().bitCount() == 1) {
+            return base.pow(exponent);
+        }
+        BigInteger result = BigInteger.ONE;
+        for (int remaining = exponent; remaining > 0; remaining >>>= 1) {
+            if ((remaining & 1) != 0) {
+                result = multiplyBounded(result, base, maxBits);
+            }
+            if (remaining > 1) {
+                base = multiplyBounded(base, base, maxBits);
+            }
+        }
+        return result;
+    }
+
+    private static BigInteger multiplyBounded(BigInteger left, BigInteger right, int maxBits) {
+        if ((long) left.abs().bitLength() + right.abs().bitLength() - 1 <= maxBits) {
+            BigInteger result = left.multiply(right);
+            if (result.abs().bitLength() <= maxBits) {
+                return result;
+            }
+        }
+        throw ErrorApiUtils.getUnchecked(new JsRangeError("Maximum BigInt size exceeded"));
     }
 
     /**
@@ -421,6 +461,7 @@ public final class NumberApiUtils {
 
     private static Object shift(Object value, Object distance, char operator) {
         Number number = toNumber(value);
+        checkPair(number, toNumber(distance));
         if (number instanceof BigInteger bigInteger) {
             BigInteger count = toCount(distance);
             return shift(bigInteger, operator == '<' ? count : count.negate());
@@ -532,6 +573,9 @@ public final class NumberApiUtils {
     }
 
     private static BigInteger toBigInteger(Number number) {
+        if (number instanceof Double || number instanceof Float) {
+            throw FunctionApiUtils.getTypeError("Cannot mix BigInt and floating-point values");
+        }
         return number instanceof BigInteger bigInteger ? bigInteger : BigInteger.valueOf(number.longValue());
     }
 
@@ -550,8 +594,7 @@ public final class NumberApiUtils {
      */
     private static BigInteger toCount(Object value) {
         Number number = toNumber(value);
-        return number instanceof BigInteger bigInteger ? bigInteger
-                : BigInteger.valueOf(getRank(number) >= RANK_FLOAT ? toInt32(number.doubleValue()) : number.longValue());
+        return toBigInteger(number);
     }
 
     /**
@@ -582,7 +625,7 @@ public final class NumberApiUtils {
      * @return the integer
      */
     public static int toInt(Object value, int defaultValue) {
-        return value == null ? defaultValue : toNumber(value).intValue();
+        return value == null ? defaultValue : (int) toNumber(value).doubleValue();
     }
 
     /**

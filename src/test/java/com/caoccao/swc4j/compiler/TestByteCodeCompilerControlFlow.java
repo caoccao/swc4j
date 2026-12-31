@@ -810,6 +810,122 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testMemberNarrowingAfterAliasChanges(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f(): any {
+                  let x: any = { v: "a" };
+                  if (typeof x.v === "string") {
+                    let alias = x;
+                    ({ v: alias.v } = { v: 5 });
+                    return typeof x.v + ":" + (x.v + 1);
+                  }
+                  return 0;
+                }""")).isEqualTo("number:6");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f(): any {
+                  let x: any = { v: "a" };
+                  if (typeof x.v === "string") {
+                    let alias = x;
+                    [alias.v] = [5];
+                    return typeof x.v + ":" + (x.v + 1);
+                  }
+                  return 0;
+                }""")).isEqualTo("number:6");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f(): any {
+                  let x: any = { v: "a" };
+                  let y = x;
+                  const ok = typeof x.v === "string";
+                  y.v = 5;
+                  if (ok) return x.v + 1;
+                  return 0;
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f(): any {
+                  let x: any = { v: "a" };
+                  const ok = typeof x.v === "string";
+                  let y = x;
+                  let change = () => {
+                    y.v = 5;
+                  };
+                  change();
+                  if (ok) return x.v + 1;
+                  return 0;
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f(): any {
+                  let x: string | int = "a";
+                  let mutate = () => {
+                    x = 5;
+                  };
+                  if (typeof x === "string") {
+                    mutate();
+                    return x && 2;
+                  }
+                  return 0;
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f(): any {
+                  let x: string | int = "a";
+                  let mutate = () => {
+                    x = 5;
+                  };
+                  if (typeof x === "string") {
+                    mutate();
+                    return x || 3;
+                  }
+                  return 0;
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f(): any {
+                  let x: string | int = "a";
+                  let mutate = () => {
+                    x = 5;
+                  };
+                  if (typeof x === "string") {
+                    mutate();
+                    return x && x + 1;
+                  }
+                  return 0;
+                }""")).isEqualTo(6);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f(): any {
+                  let x: string | int = "a";
+                  let change = () => {
+                    x = 5;
+                  };
+                  if (typeof x === "string") {
+                    change();
+                    switch (x) {
+                      case "a":
+                        return 5;
+                      default:
+                        return 0;
+                    }
+                  }
+                  return 0;
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f(): any {
+                  let x: string | int = "a";
+                  let change = () => {
+                    x = 5;
+                  };
+                  if (typeof x === "string") {
+                    change();
+                    switch (x) {
+                      case 5:
+                        return 5;
+                      default:
+                        return 0;
+                    }
+                  }
+                  return 0;
+                }""")).isEqualTo(5);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testMissingReturns(JdkVersion jdkVersion) throws Exception {
         assertNotCompilable(jdkVersion, """
                 export function f(): int {
@@ -1147,6 +1263,73 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
                 function f() {
                   return g(undefined);
                 }""")).isEqualTo(4);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchOnEnumAndConstantValues(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum E {
+                  A = 2,
+                }
+                function f() {
+                  let a: E = E.A;
+                  switch (a) {
+                    case 2:
+                      return true;
+                    default:
+                      return false;
+                  }
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum E {
+                  A = "abc",
+                  B = "",
+                }
+                function f() {
+                  let s = "";
+                  switch (E.A) {
+                    case "abc":
+                      s += "y";
+                      break;
+                    default:
+                      s += "n";
+                  }
+                  return s;
+                }""")).isEqualTo("y");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x: any = null;
+                  const c = null;
+                  switch (x) {
+                    case c:
+                      return 1;
+                    default:
+                      return 2;
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x: any = undefined;
+                  const c = undefined;
+                  switch (x) {
+                    case c:
+                      return 1;
+                    default:
+                      return 2;
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x: char = "A";
+                  const c = "A";
+                  switch (x) {
+                    case c:
+                      return 1;
+                    default:
+                      return 2;
+                  }
+                }""")).isEqualTo(1);
     }
 
     @ParameterizedTest

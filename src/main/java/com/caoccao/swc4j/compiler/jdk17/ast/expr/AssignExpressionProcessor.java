@@ -124,6 +124,7 @@ public final class AssignExpressionProcessor extends BaseAstProcessor<Swc4jAstAs
             case AndAssign, OrAssign, NullishAssign ->
                     generateLogicalAssignment(code, classWriter, assignExpr, location, hasValue);
             default -> {
+                location.checkUpdate();
                 location.generateDuplicatePrefix(code);
                 location.generateLoad(code, classWriter);
                 String type = location.getType();
@@ -195,6 +196,7 @@ public final class AssignExpressionProcessor extends BaseAstProcessor<Swc4jAstAs
             ISwc4jAstPat pat,
             boolean hasValue) throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr right = assignExpr.getRight();
+        PatternExtractionUtils.checkConstants(compiler, pat, right);
         String type = compiler.getExpressionProcessor().generateValue(code, classWriter, right, null);
         if (hasValue) {
             if (CodeGeneratorUtils.getSlotSize(type) == 2) {

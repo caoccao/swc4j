@@ -297,7 +297,7 @@ try {
   * A literal with a decimal point or an exponent is a `double`, e.g. `5.0 / 2` is `2.5`. `5.0` was the `int` `5`
   * Numbers are written with the fewest digits that identify them, e.g. `1e+23` instead of `9.999999999999999e+22`
   * Members of an enum with the value `0` or `""` are false, members with the same value are equal, and `typeof` returns the type of the value
-  * An accessor whose name is taken has the same name in all interfaces of a program and in the classes that extend each other, e.g. `get$X()`. A method of a class that has the name of an accessor that it inherits gets the name `getX$()`, and methods such as `notify()` get the name `notify$()`, because the ones of `java.lang.Object` are final
+  * An accessor whose name is taken has the same name in all interfaces of a program and in the classes that extend each other, e.g. `get$X()`. Methods that conflict with inherited property accessors or final methods of `java.lang.Object` get reserved JVM names. A source method such as `notify$()` stays distinct from `notify()`
   * The interfaces `AdaptedValue`, `FunctionValue` and `IndexedValue` of the runtime have methods whose names start with `swc4j$`, so members of a program with names such as `indexedMembers` work
   * A default value is selected by an omitted argument and by `undefined`, but not by `null` if the type of the parameter contains `null`. This includes functions in variables, references to functions, and adapted objects
   * An adapted object gets the overload that fits the arguments, its arguments and results are adapted as well, and a method can have fewer parameters than the one of the interface

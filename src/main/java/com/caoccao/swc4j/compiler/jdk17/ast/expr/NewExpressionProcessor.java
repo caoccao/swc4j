@@ -33,6 +33,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.BaseAstProcessor;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassExprUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.HeritageUtils;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
@@ -115,9 +116,11 @@ public final class NewExpressionProcessor extends BaseAstProcessor<Swc4jAstNewEx
         boolean isDeclared = typeInfo != null && typeInfo.isDeclaredInTypeScript();
         List<GenericTypeInfo.ElementType> typeArguments = new ArrayList<>();
         if (newExpr.getTypeArgs().isPresent()) {
-            for (ISwc4jAstTsType typeArg : newExpr.getTypeArgs().get().getParams()) {
-                typeArguments.add(compiler.getTypeResolver().toElementType(typeArg));
+            if (typeInfo != null) {
+                HeritageUtils.checkTypeArguments(compiler, newExpr, typeInfo, newExpr.getTypeArgs().get().getParams());
             }
+            typeArguments.addAll(HeritageUtils.complete(compiler, newExpr, typeInfo,
+                    compiler.getTypeResolver().toTypeArguments(newExpr.getTypeArgs())));
         } else if (isDeclared && !typeInfo.getTypeParams().isEmpty()) {
             List<Argument> args = CallUtils.inferArguments(
                     compiler, newExpr.getArgs().orElse(List.of()), "constructor calls");

@@ -125,7 +125,8 @@ public final class ByteCodeCompiler17 extends ByteCodeCompiler {
             String name;
             if (decl instanceof Swc4jAstClassDecl classDecl) {
                 name = classDecl.getIdent().getSym();
-                classCollector.registerType(declaration, name, JavaType.CLASS);
+                var type = classCollector.registerType(declaration, name, JavaType.CLASS);
+                classDecl.getClazz().getTypeParams().ifPresent(params -> type.getTypeParams().addAll(params.getParams()));
             } else if (decl instanceof Swc4jAstTsInterfaceDecl tsInterfaceDecl && !tsInterfaceDecl.isDeclare()) {
                 name = tsInterfaceDecl.getId().getSym();
                 classCollector.registerType(declaration, name, JavaType.INTERFACE);

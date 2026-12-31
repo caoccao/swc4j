@@ -20,6 +20,7 @@ import java.lang.invoke.MethodType;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.util.Arrays;
+import java.util.List;
 
 /**
  * Passes the calls of an interface to an object whose class does not implement it.
@@ -50,11 +51,17 @@ record InterfaceInvocationHandler(Object object) implements InvocationHandler {
         boolean isSetter = method.getReturnType() == void.class;
         Object result = null;
         if (sourceName.isMethod()) {
-            // An optional argument of the program is null
-            Object[] actualArgs = Arrays.stream(args)
-                    .map(arg -> arg == null ? FunctionApiUtils.OMITTED : arg).toArray();
-            result = FunctionApiUtils.callMember(object, sourceName.name(), actualArgs,
-                    MethodType.methodType(void.class, method.getParameterTypes()).toMethodDescriptorString());
+            // Preserve explicit null when the interface parameter permits it.
+            Object[] actualArgs = args.clone();
+            String descriptor = MethodType.methodType(method.getReturnType(), method.getParameterTypes()).toMethodDescriptorString();
+            SourceNames names = method.getDeclaringClass().getDeclaredAnnotation(SourceNames.class);
+            var nullable = names == null ? List.of() : Arrays.asList(names.nullableParameters());
+            for (int i = 0; i < args.length; i++) {
+                if (args[i] == null && !nullable.contains(method.getName() + ";" + descriptor + ";" + i)) {
+                    actualArgs[i] = FunctionApiUtils.OMITTED;
+                }
+            }
+            result = FunctionApiUtils.callMember(object, sourceName.name(), actualArgs, descriptor);
         } else {
             Object key = sourceName.isIndex() ? args[0] : sourceName.name();
             if (isSetter) {

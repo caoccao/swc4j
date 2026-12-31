@@ -223,6 +223,11 @@ public final class ValueConversionUtils {
             return true;
         }
         FunctionTypeResolver functionTypeResolver = compiler.getFunctionTypeResolver();
+        if (!functionTypeResolver.isPureFunctionType(fromType) && functionTypeResolver.isFunctionType(fromType)
+                && getDeclaredType(compiler, toType) != null && getDeclaredType(compiler, toType).isInterface()) {
+            compiler.getInterfaceAdapterResolver().generateAdaptation(code, classWriter, ast, toType);
+            return true;
+        }
         if (functionTypeResolver.isAdaptable(fromType, toType)) {
             functionTypeResolver.generateAdaptation(code, classWriter, ast, fromType, toType);
             return true;

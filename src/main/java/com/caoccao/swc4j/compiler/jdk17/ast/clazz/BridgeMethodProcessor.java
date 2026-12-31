@@ -61,6 +61,7 @@ public final class BridgeMethodProcessor {
 
     private static void addSourceName(
             ClassWriter classWriter, MethodInfo methodInfo, String name, String propertyName, boolean isOptional) {
+        classWriter.addNullableParameters(methodInfo.methodName(), methodInfo.descriptor(), methodInfo.signature().nullableDefaults());
         int parameterCount = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor()).size();
         if (propertyName != null) {
             classWriter.addSourceName(methodInfo.methodName(), parameterCount,
@@ -107,10 +108,25 @@ public final class BridgeMethodProcessor {
     public static void generateDefaultOverload(
             ByteCodeCompiler compiler, ClassWriter classWriter, ISwc4jAst ast, MethodInfo methodInfo, boolean isVarArgs)
             throws Swc4jByteCodeCompilerException {
+        generateDefaultOverload(compiler, classWriter, ast, methodInfo, isVarArgs, null);
+    }
+
+    private static void generateDefaultOverload(
+            ByteCodeCompiler compiler, ClassWriter classWriter, ISwc4jAst ast, MethodInfo methodInfo, boolean isVarArgs,
+            MemberResolver.ResolvedField field) throws Swc4jByteCodeCompilerException {
         String fullDescriptor = methodInfo.signature().fullDescriptor();
         List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
         List<String> fullParamTypes = ScoreUtils.parseParameterDescriptors(fullDescriptor);
         CodeBuilder code = new CodeBuilder();
+        if (field != null) {
+            var cp = classWriter.getConstantPool();
+            code.aload(0);
+            code.getfield(cp.addFieldRef(field.owner(), field.fieldInfo().name(), field.fieldInfo().descriptor()));
+            CodeGeneratorUtils.loadInt(code, classWriter, paramTypes.size());
+            CodeGeneratorUtils.loadInt(code, classWriter, fullParamTypes.size());
+            code.invokestatic(cp.addMethodRef("com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionApiUtils",
+                    "omitTrailingArguments", "(Ljava/lang/Object;II)V"));
+        }
         code.aload(0);
         int slot = 1;
         for (int i = 0; i < fullParamTypes.size(); i++) {
@@ -134,7 +150,7 @@ public final class BridgeMethodProcessor {
         }
         CodeGeneratorUtils.generateReturn(
                 code, compiler.getTypeResolver().createReturnTypeInfoFromDescriptor(methodInfo.returnType()));
-        MethodGenerationUtils.addMethod(compiler, classWriter, code, MethodGenerationUtils.ACC_PUBLIC,
+        MethodGenerationUtils.addMethod(compiler, classWriter, code, MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_SYNTHETIC,
                 methodInfo.methodName(), methodInfo.descriptor(), ast, null);
     }
 
@@ -451,6 +467,10 @@ public final class BridgeMethodProcessor {
             }
             Optional<MethodInfo> implementation = findImplementation(methodInfo, implementations.stream());
             MemberResolver.ResolvedField field;
+            if (implementation.isPresent() && !compiler.getInterfaceAdapterResolver()
+                    .fitsJavaContract("L" + internalName + ";", method.owner, methodInfo, implementation.get())) {
+                throw getException(ast, "Method " + method.name + " does not match the specialized interface " + method.owner);
+            }
             if (implementation.isPresent()) {
                 generateBridgeMethod(classWriter, ast, methodInfo, implementation.get());
             } else if ((field = findFunctionField(typeInfo, method.name, methodInfo)) != null) {
@@ -556,6 +576,14 @@ public final class BridgeMethodProcessor {
             ClassWriter classWriter, ISwc4jAst ast, JavaTypeInfo typeInfo, InheritedMethod method)
             throws Swc4jByteCodeCompilerException {
         if (ClassHierarchyUtils.isInterface(compiler, method.owner)) {
+            MethodInfo overload = method.methodInfo;
+            if (!classWriter.isInterface() && !classWriter.hasMethod(overload.methodName(), overload.descriptor())) {
+                MemberResolver.ResolvedField field = compiler.getMemberResolver().findField(typeInfo.getInternalName(), method.name);
+                if (field != null && !field.fieldInfo().isStatic() && getFunctionInfo(field.fieldInfo().descriptor()) != null) {
+                    generateDefaultOverload(compiler, classWriter, ast, overload, false, field);
+                    return true;
+                }
+            }
             // The overload of an interface calls the full method, which decides about its missing arguments
             generateDefaultOverloads(classWriter, ast, typeInfo.getInternalName());
             return true;
@@ -847,6 +875,17 @@ public final class BridgeMethodProcessor {
         } else {
             CodeGeneratorUtils.loadParameter(code, 1, type);
             code.putfield(fieldRef);
+            code.aload(0);
+            code.ldc(classWriter.getConstantPool().addString(method.propertyName));
+            var parameter = methodInfo.signature().getParameterTypeInfo(0);
+            if (parameter != null && parameter.isUndefinedOnly()) {
+                code.aload(1);
+            } else {
+                code.aload(0);
+            }
+            code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                    "com/caoccao/swc4j/compiler/jdk17/ast/utils/ObjectApiUtils", "markPresent",
+                    "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Object;)V"));
             code.returnVoid();
         }
         MethodGenerationUtils.addMethod(compiler, classWriter, code,

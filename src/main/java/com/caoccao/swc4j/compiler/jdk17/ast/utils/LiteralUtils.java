@@ -25,6 +25,7 @@ import com.caoccao.swc4j.ast.expr.Swc4jAstFnExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstSeqExpr;
+import com.caoccao.swc4j.ast.expr.Swc4jAstTpl;
 import com.caoccao.swc4j.ast.expr.Swc4jAstUnaryExpr;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBool;
@@ -59,6 +60,10 @@ public final class LiteralUtils {
      */
     public static Object getConstant(ISwc4jAstExpr expr) {
         ISwc4jAstExpr innerExpr = AstUtils.stripParentheses(expr);
+        if (innerExpr instanceof Swc4jAstTpl template && template.getExprs().isEmpty()) {
+            var text = template.getQuasis().get(0);
+            return text.getCooked().orElse(text.getRaw());
+        }
         if (innerExpr instanceof Swc4jAstStr str) {
             return str.getValue();
         }

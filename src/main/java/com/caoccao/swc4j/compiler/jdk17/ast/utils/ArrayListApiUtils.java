@@ -362,11 +362,12 @@ public final class ArrayListApiUtils {
      */
     public static ArrayList<Object> flatMap(List<?> list, ArrayCallback callback) {
         ArrayList<Object> result = new ArrayList<>();
-        for (Object element : map(list, callback)) {
-            if (element instanceof List<?> elements) {
+        for (int i = 0, length = list.size(); i < Math.min(length, list.size()); i++) {
+            Object value = callback.call(list.get(i), i, list);
+            if (ArrayStaticApiUtils.ofArray(value) instanceof List<?> elements) {
                 result.addAll(elements);
             } else {
-                result.add(element);
+                result.add(value);
             }
         }
         return result;
@@ -377,8 +378,8 @@ public final class ArrayListApiUtils {
             return;
         }
         for (Object element : source) {
-            if (depth > 0 && element instanceof List) {
-                flattenInto((List<?>) element, depth - 1, target);
+            if (depth > 0 && ArrayStaticApiUtils.ofArray(element) instanceof List<?> nested) {
+                flattenInto(nested, depth - 1, target);
             } else {
                 target.add(element);
             }
@@ -395,6 +396,14 @@ public final class ArrayListApiUtils {
         for (int i = 0, length = list.size(); i < Math.min(length, list.size()); i++) {
             callback.call(list.get(i), i, list);
         }
+    }
+
+    /** Report missing required tuple positions before attempting primitive conversion. */
+    public static Object getTupleElement(List<?> list, int index, int requiredLength) {
+        if (index >= list.size() && index < requiredLength) {
+            throw ErrorApiUtils.getUnchecked(new JsRangeError("Missing tuple element at index " + index));
+        }
+        return get(list, index);
     }
 
     /**
@@ -513,9 +522,9 @@ public final class ArrayListApiUtils {
      * @return a new list of the results
      */
     public static ArrayList<Object> map(List<?> list, ArrayCallback callback) {
-        ArrayList<Object> result = new ArrayList<>(list.size());
+        ArrayList<Object> result = new ArrayList<>(Collections.nCopies(list.size(), null));
         for (int i = 0, length = list.size(); i < Math.min(length, list.size()); i++) {
-            result.add(callback.call(list.get(i), i, list));
+            result.set(i, callback.call(list.get(i), i, list));
         }
         return result;
     }
@@ -645,6 +654,9 @@ public final class ArrayListApiUtils {
      * @param value the element
      */
     public static void set(List<Object> list, int index, Object value) {
+        if (index < 0) {
+            throw FunctionApiUtils.getTypeError("Invalid list index");
+        }
         if (index < list.size()) {
             list.set(index, value);
         } else {
@@ -744,10 +756,14 @@ public final class ArrayListApiUtils {
      * @return the list
      */
     public static List<Object> sort(List<Object> list, BiFunction<Object, Object, Object> callback) {
-        list.sort(callback == null ? defaultComparator() : Comparator.nullsLast((left, right) -> {
+        List<Object> snapshot = new ArrayList<>(list);
+        snapshot.sort(callback == null ? defaultComparator() : Comparator.nullsLast((left, right) -> {
             Object result = callback.apply(left, right);
             return result == null ? 0 : (int) Math.signum(((Number) result).doubleValue());
         }));
+        for (int i = 0; i < snapshot.size(); i++) {
+            set(list, i, snapshot.get(i));
+        }
         return list;
     }
 
@@ -907,20 +923,9 @@ public final class ArrayListApiUtils {
      */
     @SuppressWarnings("unchecked")
     public static ArrayList<Object> with(List<?> list, int index, Object value) {
-        if (list == null || list.isEmpty()) {
-            return new ArrayList<>();
-        }
-
-        int length = list.size();
-
-        // Handle negative indices
-        int actualIndex = index < 0 ? length + index : index;
-
-        // Check bounds
-        if (actualIndex < 0 || actualIndex >= length) {
-            // JavaScript throws RangeError for out of bounds
-            // We'll return a copy without modification for now
-            return new ArrayList<>(list);
+        int actualIndex = index < 0 ? list.size() + index : index;
+        if (actualIndex < 0 || actualIndex >= list.size()) {
+            throw ErrorApiUtils.getUnchecked(new JsRangeError("Invalid array index " + index));
         }
 
         // Create a copy of the list

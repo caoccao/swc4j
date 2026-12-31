@@ -269,6 +269,9 @@ public final class TypeGuardUtils {
         }
         aliasTypes.values().removeIf(type -> isAssignedBetween(compiler, function, constantExpr, ident, type.path())
                 || AssignmentAnalyzer.getDeclarationCount(function, type.path().get(0)) > 1);
+        aliasTypes.replaceAll((reference, type) -> type.type() != null
+                && hasHiddenChangeBetween(compiler, function, constantExpr, ident, reference, type.path())
+                ? new TypeNarrowing.NarrowedType(type.type(), type.path(), true) : type);
         types.putAll(aliasTypes);
     }
 
@@ -702,6 +705,20 @@ public final class TypeGuardUtils {
                 || ast.getChildNodes().stream().anyMatch(child -> isAssigned(compiler, child, path));
     }
 
+    /** Check alias writes and calls between a saved condition and its use. */
+    private static boolean hasHiddenChangeBetween(ByteCodeCompiler compiler, ISwc4jAst ast, ISwc4jAstExpr expr,
+                                                  Swc4jAstIdent use, List<Object> reference, List<String> path) {
+        if (ast == expr) {
+            return false;
+        }
+        if ((getAssignedTarget(ast) != null || ast instanceof Swc4jAstCallExpr)
+                && isRunningBetween(ast, expr, use) && getHiddenChanges(compiler, ast).test(reference, path)) {
+            return true;
+        }
+        return ast.getChildNodes().stream().anyMatch(child ->
+                hasHiddenChangeBetween(compiler, child, expr, use, reference, path));
+    }
+
     /**
      * Can a variable or a member change between the calculation of a condition that a constant holds and the use of the
      * constant. An assignment after the use only matters in a loop around the use, and one in another function can run at
@@ -807,13 +824,20 @@ public final class TypeGuardUtils {
      */
     private static boolean isMemberAssigned(ByteCodeCompiler compiler, ISwc4jAst ast, List<String> path) {
         ISwc4jAst target = getAssignedTarget(ast);
+        return target != null && writesMember(compiler, target, path)
+                || ast.getChildNodes().stream().anyMatch(child -> isMemberAssigned(compiler, child, path));
+    }
+
+    private static boolean writesMember(ByteCodeCompiler compiler, ISwc4jAst target, List<String> path) {
+        if (!(target instanceof Swc4jAstMemberExpr)) {
+            return target.getChildNodes().stream().anyMatch(child -> writesMember(compiler, child, path));
+        }
         List<String> targetPath = target instanceof Swc4jAstMemberExpr ? getPath(compiler, target) : null;
         String name = target instanceof Swc4jAstMemberExpr memberExpr
                 ? targetPath != null ? targetPath.get(targetPath.size() - 1)
                 : compiler.getTypeResolver().extractMemberExprPropName(memberExpr) : null;
         return target instanceof Swc4jAstMemberExpr && (name == null || AssignmentAnalyzer.ANY_NAME.equals(name)
-                || path.subList(1, path.size()).contains(name))
-                || ast.getChildNodes().stream().anyMatch(child -> isMemberAssigned(compiler, child, path));
+                || path.subList(1, path.size()).contains(name));
     }
 
     private static boolean isMentioned(ByteCodeCompiler compiler, ISwc4jAst ast, List<String> path) {

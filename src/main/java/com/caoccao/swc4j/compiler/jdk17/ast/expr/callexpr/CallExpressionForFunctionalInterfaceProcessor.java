@@ -31,6 +31,7 @@ import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.HeritageUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LineNumberUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
 import com.caoccao.swc4j.compiler.memory.MemberAccess;
@@ -62,17 +63,12 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
     }
 
     /**
-     * Get the bits of the arguments that a call omits or that are undefined.
+     * Mark an argument that is omitted or evaluates to undefined.
      */
-    private static int getOmittedArguments(List<Argument> arguments, List<String> paramTypes) {
-        int omittedArguments = 0;
-        for (int i = 0; i < Math.min(paramTypes.size(), Integer.SIZE); i++) {
-            if (!TypeConversionUtils.isPrimitiveType(paramTypes.get(i))
-                    && (i >= arguments.size() || Argument.TYPE_UNDEFINED.equals(arguments.get(i).type()))) {
-                omittedArguments |= 1 << i;
-            }
-        }
-        return omittedArguments;
+    private static void setOmitted(CodeBuilder code, ClassWriter classWriter, int slot, int index) {
+        code.aload(slot);
+        CodeGeneratorUtils.loadInt(code, classWriter, index);
+        code.invokevirtual(classWriter.getConstantPool().addMethodRef("java/util/BitSet", "set", "(I)V"));
     }
 
     /**
@@ -106,15 +102,28 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
         if (args.size() < requiredCount) {
             throw getException(ast, "Expected at least " + requiredCount + " arguments but got " + args.size());
         }
-        int omittedArguments = getOmittedArguments(arguments, paramTypes.subList(0, fixedCount));
         int functionSlot = -1;
-        if (omittedArguments != 0) {
-            functionSlot = compiler.getMemory().getCompilationContext().getLocalVariableTable()
-                    .allocateTemporary(ConstantJavaType.LJAVA_LANG_OBJECT);
-            code.dup();
-            code.astore(functionSlot);
+        int omissionSlot = -1;
+        for (int i = 0; i < fixedCount; i++) {
+            boolean omitted = i >= arguments.size() || Argument.TYPE_UNDEFINED.equals(arguments.get(i).type());
+            if (!TypeConversionUtils.isPrimitiveType(paramTypes.get(i)) && (omitted || arguments.get(i).undefinedOnly())) {
+                if (functionSlot < 0) {
+                    var locals = compiler.getMemory().getCompilationContext().getLocalVariableTable();
+                    functionSlot = locals.allocateTemporary(ConstantJavaType.LJAVA_LANG_OBJECT);
+                    omissionSlot = locals.allocateTemporary("Ljava/util/BitSet;");
+                    code.dup();
+                    code.astore(functionSlot);
+                    var cp = classWriter.getConstantPool();
+                    code.newInstance(cp.addClass("java/util/BitSet"));
+                    code.dup();
+                    code.invokespecial(cp.addMethodRef("java/util/BitSet", "<init>", "()V"));
+                    code.astore(omissionSlot);
+                }
+                if (omitted) {
+                    setOmitted(code, classWriter, omissionSlot, i);
+                }
+            }
         }
-        // An omitted argument is null, which the function replaces by its default value
         for (int i = args.size(); i < fixedCount; i++) {
             if (TypeConversionUtils.isPrimitiveType(paramTypes.get(i))) {
                 throw getException(ast, "Expected at least " + (i + 1) + " arguments but got " + args.size());
@@ -137,14 +146,21 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
                         && !TypeConversionUtils.isPrimitiveType(paramType.type());
                 CallUtils.generateArgument(compiler, code, classWriter, arguments.get(i).expr(), paramType,
                         isErased ? declaredType : paramType);
+                if (arguments.get(i).undefinedOnly() && !TypeConversionUtils.isPrimitiveType(paramType.type())) {
+                    code.dup();
+                    List<Integer> present = List.of(code.getCurrentOffset());
+                    code.ifnonnull(0);
+                    setOmitted(code, classWriter, omissionSlot, i);
+                    CodeGeneratorUtils.patchBranches(code, present);
+                }
             }
         }
-        if (omittedArguments != 0) {
+        if (functionSlot >= 0) {
             var cp = classWriter.getConstantPool();
             code.aload(functionSlot);
-            CodeGeneratorUtils.loadInt(code, classWriter, omittedArguments);
+            code.aload(omissionSlot);
             code.invokestatic(cp.addMethodRef("com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionApiUtils",
-                    "omitArguments", "(Ljava/lang/Object;I)V"));
+                    "omitArguments", "(Ljava/lang/Object;Ljava/util/BitSet;)V"));
         }
         LineNumberUtils.setLineNumber(compiler, code, ast);
         CallUtils.generateInterfaceCall(
@@ -230,6 +246,9 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
             typeArguments.putAll(CallUtils.inferTypeArguments(compiler, typeParams, methodInfo,
                     CallUtils.inferArguments(compiler, args, "function calls"), Map.of()));
         } else {
+            if (typeParams.get(0).getParent() instanceof Swc4jAstTsTypeParamDecl declaration) {
+                types = HeritageUtils.complete(compiler, typeArgs.get(), declaration.getParams(), types);
+            }
             for (Swc4jAstTsTypeParam typeParam : typeParams) {
                 int index = typeParam.getParent() instanceof Swc4jAstTsTypeParamDecl typeParamDecl
                         ? typeParamDecl.getParams().indexOf(typeParam) : -1;

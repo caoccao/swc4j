@@ -18,6 +18,8 @@ package com.caoccao.swc4j.compiler.ast.expr.lit.arraylit;
 
 import com.caoccao.swc4j.compiler.BaseTestCompileSuite;
 import com.caoccao.swc4j.compiler.JdkVersion;
+import com.caoccao.swc4j.exceptions.JsRangeError;
+import org.assertj.core.api.Assertions;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -575,7 +577,7 @@ public class TestCompileAstArrayLitNonMutating extends BaseTestCompileSuite {
                     }
                   }
                 }""");
-        assertThat(runner.createInstanceRunner("com.A").<Object>invoke("test")).isEqualTo(List.of());
+        Assertions.assertThatThrownBy(() -> runner.createInstanceRunner("com.A").invoke("test")).hasCauseInstanceOf(JsRangeError.class);
     }
 
     @ParameterizedTest
@@ -681,7 +683,7 @@ public class TestCompileAstArrayLitNonMutating extends BaseTestCompileSuite {
                     }
                   }
                 }""");
-        assertThat(runner.createInstanceRunner("com.A").<Object>invoke("test")).isEqualTo(List.of(1, 2, 3));
+        Assertions.assertThatThrownBy(() -> runner.createInstanceRunner("com.A").invoke("test")).hasCauseInstanceOf(JsRangeError.class);
     }
 
     @ParameterizedTest

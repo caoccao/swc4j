@@ -59,6 +59,7 @@ public class ClassWriter {
     private final List<String> interfaces = new ArrayList<>();
     private final List<MethodInfo> methods = new ArrayList<>();
     private final Set<String> nestMembers = new LinkedHashSet<>();
+    private final Set<String> nullableParameters = new TreeSet<>();
     /**
      * The names that methods have in the source code, by the name in the class file.
      */
@@ -71,6 +72,7 @@ public class ClassWriter {
      */
     private ClassWriter nestHost;
     private String sourceFileName;
+    private boolean sourceClass;
 
     /**
      * Constructs a ClassWriter with the specified class name and default superclass (Object).
@@ -198,6 +200,13 @@ public class ClassWriter {
                 kind.symbol + ";" + JvmNameUtils.encode(sourceName) + (isOptional ? ";?" : ""));
     }
 
+    /** Record nullable parameter positions separately for each overload. */
+    public void addNullableParameters(String name, String descriptor, Set<Integer> positions) {
+        for (int position : positions) {
+            nullableParameters.add(name + ";" + descriptor + ";" + position);
+        }
+    }
+
     /**
      * Gets the class name.
      *
@@ -216,6 +225,11 @@ public class ClassWriter {
         return constantPool;
     }
 
+    /** Identify user classes for structural casts even when no member needs a name mapping. */
+    public void markSourceClass() {
+        sourceClass = true;
+    }
+
     /**
      * Get the names that the methods of the class have in the source code, which the runtime needs if the name in the class
      * file is another one or looks like the name of an accessor.
@@ -224,7 +238,7 @@ public class ClassWriter {
      */
     private List<String> getSourceNames() {
         List<String> names = new ArrayList<>();
-        boolean isUnclear = isInterface();
+        boolean isUnclear = isInterface() || sourceClass || !nullableParameters.isEmpty();
         for (MethodInfo method : methods) {
             if ((method.accessFlags & ACC_STATIC) != 0 || method.name.startsWith("<")) {
                 continue;
@@ -359,13 +373,10 @@ public class ClassWriter {
             writeAttribute(out, "RuntimeVisibleAnnotations", attribute -> {
                 attribute.writeShort(1);
                 attribute.writeShort(constantPool.addUtf8(SOURCE_NAMES));
-                attribute.writeShort(1);
-                attribute.writeShort(constantPool.addUtf8("value"));
-                attribute.writeByte('[');
-                attribute.writeShort(names.size());
-                for (String name : names) {
-                    attribute.writeByte('s');
-                    attribute.writeShort(constantPool.addUtf8(name));
+                attribute.writeShort(nullableParameters.isEmpty() ? 1 : 2);
+                writeStrings(attribute, "value", names);
+                if (!nullableParameters.isEmpty()) {
+                    writeStrings(attribute, "nullableParameters", nullableParameters);
                 }
             });
         }
@@ -441,6 +452,17 @@ public class ClassWriter {
         } else {
             out.writeShort(1);
             writeAttribute(out, "Code", attribute -> writeCode(attribute, method));
+        }
+    }
+
+    private void writeStrings(DataOutputStream out, String name, Collection<String> values) throws IOException {
+        checkLimit("Annotation " + name + " has", values.size(), MAX_U2, "values");
+        out.writeShort(constantPool.addUtf8(name));
+        out.writeByte('[');
+        out.writeShort(values.size());
+        for (String value : values) {
+            out.writeByte('s');
+            out.writeShort(constantPool.addUtf8(value));
         }
     }
 

@@ -333,6 +333,19 @@ public final class CallExpressionForMemberProcessor {
             StringApiUtils.convertToString(code, classWriter, call.receiver.type());
         } else if (call.method != null) {
             ValueConversionUtils.generateCast(compiler, code, classWriter, ast, call.valueType, call.receiver.type());
+            var cp = classWriter.getConstantPool();
+            if (call.method.isInterface() && compiler.getObjectLiteralProcessor().isInstanceType(call.receiver.type())) {
+                int receiverClass = cp.addClass(TypeConversionUtils.descriptorToInternalName(call.receiver.type()));
+                code.ldc(cp.addString(call.methodName));
+                code.ldc(receiverClass);
+                code.invokestatic(cp.addMethodRef("com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionApiUtils",
+                        "prepareMember", "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;"));
+                code.checkcast(receiverClass);
+            } else if (!args.isEmpty()) {
+                code.dup();
+                code.invokestatic(cp.addMethodRef("java/util/Objects", "requireNonNull", "(Ljava/lang/Object;)Ljava/lang/Object;"));
+                code.pop();
+            }
             Map<Object, GenericTypeInfo.ElementType> typeArguments =
                     CallUtils.getTypeArguments(compiler, call.receiver, call.method, typeArgs, call.args);
             CallUtils.generateCall(compiler, code, classWriter, ast, call.args, call.method, typeArguments);
@@ -472,7 +485,8 @@ public final class CallExpressionForMemberProcessor {
     private boolean isTextConversion(String receiverType, String methodName, List<Swc4jAstExprOrSpread> args) {
         return ConstantJavaMethod.METHOD_TO_STRING.equals(methodName) && args.isEmpty() && receiverType != null
                 && !ConstantJavaType.ABBR_VOID.equals(receiverType)
-                && (TypeConversionUtils.isPrimitiveType(TypeConversionUtils.getPrimitiveType(receiverType))
+                && (ValueConversionUtils.getEnumValueType(compiler, receiverType) != null
+                || TypeConversionUtils.isPrimitiveType(TypeConversionUtils.getPrimitiveType(receiverType))
                 || switch (receiverType) {
             case ConstantJavaType.LJAVA_LANG_NUMBER, ConstantJavaType.LJAVA_LANG_OBJECT,
                  ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP -> true;

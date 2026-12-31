@@ -73,7 +73,7 @@ public final class InterfaceAdapterResolver {
             if (Modifier.isAbstract(method.getModifiers()) && !FunctionApiUtils.isObjectMethod(method)) {
                 MethodInfo methodInfo = MemberResolver.toMethodInfo(method);
                 members.putIfAbsent(methodInfo.methodName() + methodInfo.descriptor(),
-                        new Member(method.getName(), methodInfo, false, false));
+                        new Member(method.getName(), methodInfo, false, false, internalName));
             }
         }
     }
@@ -145,7 +145,8 @@ public final class InterfaceAdapterResolver {
                 isFound = type != null && isCallable(type);
                 for (MemberResolver.ResolvedMethod candidate
                         : compiler.getMemberResolver().getMethods(owner, member.name)) {
-                    isFound |= isFittingMethod(candidate.methodInfo(), methodInfo, visitedTypes);
+                    isFound |= isFittingMethod(candidate.methodInfo(), methodInfo, visitedTypes)
+                            && (member.javaOwner == null || fitsJavaContract(toType, member.javaOwner, methodInfo, candidate.methodInfo()));
                 }
             }
             if (!isFound && !member.isOptional) {
@@ -227,6 +228,9 @@ public final class InterfaceAdapterResolver {
         // The cast reports a value without members
         castBranches.add(code.getCurrentOffset());
         code.ifeq(0);
+        code.aload(0);
+        code.ldc(interfaceClass);
+        code.invokestatic(cp.addMethodRef(OBJECT_API_UTILS, "checkMembers", "(Ljava/lang/Object;Ljava/lang/Class;)V"));
         code.newInstance(cp.addClass(className));
         code.dup();
         code.aload(0);
@@ -498,6 +502,30 @@ public final class InterfaceAdapterResolver {
                 || ValueConversionUtils.isArrayConversion(compiler, type.type(), memberType);
     }
 
+    /** Check Java type variables against the inherited arguments before adapting the erased method. */
+    public boolean fitsJavaContract(String receiver, String owner, MethodInfo contract, MethodInfo candidate)
+            throws Swc4jByteCodeCompilerException {
+        var substitutions = compiler.getMemberResolver().getTypeArguments(
+                new GenericTypeInfo.ElementType(receiver, null), owner);
+        if (substitutions.isEmpty()) {
+            return true;
+        }
+        var result = contract.getReturnElementType().substitute(substitutions);
+        if (!result.type().equals(contract.returnType()) && !isFitting(candidate.returnType(), result.type(), new HashSet<>())) {
+            return false;
+        }
+        var types = ScoreUtils.parseParameterDescriptors(contract.descriptor());
+        var actual = ScoreUtils.parseParameterDescriptors(candidate.descriptor());
+        for (int i = 0; i < Math.min(types.size(), actual.size()); i++) {
+            var parameter = new GenericTypeInfo.ElementType(types.get(i), contract.signature().getParameterTypeInfo(i));
+            String expected = parameter.substitute(substitutions).type();
+            if (!expected.equals(types.get(i)) && !isFitting(expected, actual.get(i), new HashSet<>())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private boolean isFittingMethod(MethodInfo candidate, MethodInfo methodInfo, Set<List<String>> visitedTypes)
             throws Swc4jByteCodeCompilerException {
         if (candidate.isStatic() || candidate.access() != MemberAccess.PUBLIC) {
@@ -576,10 +604,15 @@ public final class InterfaceAdapterResolver {
     }
 
     private boolean isWithLength(String type) {
-        return ConstantJavaType.LJAVA_LANG_STRING.equals(type) || TypeConversionUtils.isArrayDescriptor(type)
+        return ConstantJavaType.LJAVA_LANG_STRING.equals(type)
+                || ConstantJavaType.LJAVA_LANG_STRING.equals(ValueConversionUtils.getEnumValueType(compiler, type))
+                || TypeConversionUtils.isArrayDescriptor(type)
                 || ClassHierarchyUtils.isAssignable(compiler, type, ConstantJavaType.LJAVA_UTIL_LIST);
     }
 
-    private record Member(String name, MethodInfo methodInfo, boolean isAccessor, boolean isOptional) {
+    private record Member(String name, MethodInfo methodInfo, boolean isAccessor, boolean isOptional, String javaOwner) {
+        Member(String name, MethodInfo methodInfo, boolean isAccessor, boolean isOptional) {
+            this(name, methodInfo, isAccessor, isOptional, null);
+        }
     }
 }

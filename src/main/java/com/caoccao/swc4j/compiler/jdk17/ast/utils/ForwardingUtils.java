@@ -68,10 +68,10 @@ public final class ForwardingUtils {
         int fixedCount = getFixedCount(compiler, paramTypes, target);
         // The instance of a function knows if the caller omits an argument whose parameter can also be null
         boolean isOmissionPossible = target.isStatic() && !target.signature().nullableDefaults().isEmpty();
-        int omissionSlot = !isOmissionPossible ? -1 : localVariableTable.allocateTemporary(ConstantJavaType.ABBR_INTEGER);
+        int omissionSlot = !isOmissionPossible ? -1 : localVariableTable.allocateTemporary("Ljava/util/BitSet;");
         if (isOmissionPossible) {
             generateOmittedArguments(code, classWriter);
-            code.istore(omissionSlot);
+            code.astore(omissionSlot);
         }
         boolean isMasked = target.hasMaskedOverload() && IntStream.range(0, fixedCount).anyMatch(
                 i -> isUndefinedPossible(paramTypes.get(i), target, i)
@@ -90,9 +90,7 @@ public final class ForwardingUtils {
                 List<Integer> presentBranches = new ArrayList<>(List.of(code.getCurrentOffset()));
                 code.ifnonnull(0);
                 if (isNullable) {
-                    code.iload(omissionSlot);
-                    CodeGeneratorUtils.loadInt(code, classWriter, 1 << i);
-                    code.iand();
+                    ForwardingUtils.generateOmissionCheck(code, classWriter, omissionSlot, i);
                     presentBranches.add(code.getCurrentOffset());
                     code.ifeq(0);
                 }
@@ -128,6 +126,14 @@ public final class ForwardingUtils {
         generateReturn(compiler, code, classWriter, ast, target.returnType(), methodInfo.returnType());
     }
 
+    /** Test one omission bit, including parameters beyond the first word. */
+    public static void generateOmissionCheck(CodeBuilder code, ClassWriter classWriter, int slot, int index) {
+        code.aload(slot);
+        CodeGeneratorUtils.loadInt(code, classWriter, index);
+        code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                "com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionApiUtils", "isOmitted", "(Ljava/util/BitSet;I)Z"));
+    }
+
     /**
      * Push the bits of the arguments that the caller of the current function omits.
      *
@@ -138,7 +144,7 @@ public final class ForwardingUtils {
         code.aload(0);
         code.invokestatic(classWriter.getConstantPool().addMethodRef(
                 "com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionApiUtils", "takeOmittedArguments",
-                "(Ljava/lang/Object;)I"));
+                "(Ljava/lang/Object;)Ljava/util/BitSet;"));
     }
 
     /**
@@ -221,7 +227,7 @@ public final class ForwardingUtils {
      * Has a parameter a default value that does not replace null, so only an omitted argument selects it.
      */
     private static boolean isNullableDefault(String paramType, MethodInfo target, int index) {
-        return index < Integer.SIZE && target.signature().defaultParameters().contains(index)
+        return target.signature().defaultParameters().contains(index)
                 && !TypeConversionUtils.isPrimitiveType(paramType) && !isUndefinedPossible(paramType, target, index);
     }
 

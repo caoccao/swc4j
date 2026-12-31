@@ -39,6 +39,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConstantUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.HeritageUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralTypeUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ThisUtils;
@@ -1638,21 +1639,30 @@ public final class TypeResolver {
         if (tsType instanceof Swc4jAstTsTupleType tupleType) {
             List<GenericTypeInfo.ElementType> elementTypes = new ArrayList<>();
             int requiredCount = 0;
-            boolean hasRest = false;
+            int restIndex = -1;
             for (Swc4jAstTsTupleElement tupleElement : tupleType.getElemTypes()) {
                 boolean isRest = tupleElement.getTy() instanceof Swc4jAstTsRestType
                         || tupleElement.getLabel().orElse(null) instanceof Swc4jAstRestPat;
-                hasRest |= isRest;
+                if (isRest) {
+                    restIndex = elementTypes.size();
+                }
                 boolean isOptional = tupleElement.getTy() instanceof Swc4jAstTsOptionalType
                         || tupleElement.getLabel().orElse(null) instanceof Swc4jAstBindingIdent bindingIdent
                         && isOptional(bindingIdent);
                 requiredCount += isRest || isOptional ? 0 : 1;
                 // Only the elements before a rest element have a fixed position
-                if (!hasRest) {
-                    elementTypes.add(toValueType(tupleElement.getTy()));
+                ISwc4jAstTsType element = tupleElement.getTy() instanceof Swc4jAstTsRestType rest
+                        ? rest.getTypeAnn() : tupleElement.getTy();
+                var type = toValueType(element);
+                if (isRest) {
+                    type = type.genericTypeInfo() != null && type.genericTypeInfo().getElementType() != null
+                            ? type.genericTypeInfo().getElementType() : TypeConversionUtils.isArrayDescriptor(type.type())
+                            ? new GenericTypeInfo.ElementType(TypeConversionUtils.getArrayElementType(type.type()), null)
+                            : GenericTypeInfo.ElementType.OBJECT;
                 }
+                elementTypes.add(type);
             }
-            return elementTypes.isEmpty() ? null : GenericTypeInfo.ofTuple(elementTypes).withLength(requiredCount, hasRest);
+            return GenericTypeInfo.ofTuple(elementTypes).withLength(requiredCount, restIndex);
         }
         if (tsType instanceof Swc4jAstTsFnType fnType) {
             return toFunctionType(fnType.getTypeParams(), fnType.getParams(), Optional.of(fnType.getTypeAnn()))
@@ -1672,7 +1682,11 @@ public final class TypeResolver {
             boolean isNullable = unionType.getTypes().stream().anyMatch(TypeResolver::isNullType)
                     || elementTypes.stream().anyMatch(type -> type.genericTypeInfo() != null
                     && type.genericTypeInfo().isNullable());
-            return isNullable ? toNullableInfo(elementType) : elementType.genericTypeInfo();
+            GenericTypeInfo info = isNullable ? toNullableInfo(elementType) : elementType.genericTypeInfo();
+            if (isNullable && !isNullable(unionType)) {
+                return (info == null ? GenericTypeInfo.ofClass(List.of()) : info).withUndefined();
+            }
+            return info;
         }
         if (tsType instanceof Swc4jAstTsIntersectionType intersectionType) {
             return mapIntersectionInfo(intersectionType);
@@ -2048,7 +2062,9 @@ public final class TypeResolver {
             // The descriptor does not tell that the value was declared with the class of Java
             return GenericTypeInfo.ofClass(toTypeArguments(typeRef.getTypeParams()));
         }
-        return typeArgs.isEmpty() ? null : GenericTypeInfo.ofClass(toTypeArguments(typeRef.getTypeParams()));
+        HeritageUtils.checkTypeArguments(compiler, typeRef, typeInfo, typeArgs);
+        return typeArgs.isEmpty() ? null : GenericTypeInfo.ofClass(HeritageUtils.complete(
+                compiler, typeRef, typeInfo, toTypeArguments(typeRef.getTypeParams())));
     }
 
     private String mapUnionTypeToDescriptor(
@@ -2146,8 +2162,15 @@ public final class TypeResolver {
         }
         if (elementType == null && genericTypeInfo != null) {
             Integer index = getTupleLiteralIndex(indexType);
-            elementType = !genericTypeInfo.isTuple() ? genericTypeInfo.getElementType()
-                    : index == null ? null : genericTypeInfo.getElementType(index);
+            if (genericTypeInfo.isTuple() && index == null && indexType instanceof Swc4jAstTsKeywordType keyword
+                    && keyword.getKind() == com.caoccao.swc4j.ast.enums.Swc4jAstTsKeywordTypeKind.TsNumberKeyword) {
+                for (var item : genericTypeInfo.getElementTypes()) {
+                    elementType = getCommonType(elementType, item);
+                }
+            } else {
+                elementType = !genericTypeInfo.isTuple() ? genericTypeInfo.getElementType()
+                        : index == null ? null : genericTypeInfo.getElementType(index);
+            }
         }
         return elementType == null ? GenericTypeInfo.ElementType.OBJECT : elementType;
     }

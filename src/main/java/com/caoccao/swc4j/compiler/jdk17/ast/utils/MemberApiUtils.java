@@ -72,7 +72,7 @@ final class MemberApiUtils {
      * @param type   the interface
      * @return the adapter
      */
-    private static Object adapt(Object object, Class<?> type) {
+    static Object adapt(Object object, Class<?> type) {
         return Proxy.newProxyInstance(type.getClassLoader(), FunctionApiUtils.isFunction(object)
                         ? new Class<?>[]{type, AdaptedValue.class, FunctionValue.class}
                         : new Class<?>[]{type, AdaptedValue.class},
@@ -162,6 +162,9 @@ final class MemberApiUtils {
         try {
             if (field != null && field.isSynthetic()) {
                 field.set(object, null);
+                if (object instanceof IndexedValue indexed) {
+                    indexed.swc4j$getIndexedMembers().remove(name);
+                }
             }
         } catch (IllegalAccessException e) {
             return false;
@@ -263,18 +266,16 @@ final class MemberApiUtils {
         });
     }
 
-    /**
-     * Find a method that the compiler added.
-     *
-     * @param clazz         the class
-     * @param jvmName       the name in the class file
-     * @param argumentCount the count of the arguments
-     * @return the method or null if there is none
-     */
-    static Method findSyntheticMethod(Class<?> clazz, String jvmName, int argumentCount) {
-        return getMethods(clazz, argumentCount).stream()
-                .filter(method -> method.isSynthetic() && method.getName().equals(jvmName)).findFirst()
-                .map(method -> findAccessibleMethod(clazz, method)).orElse(null);
+    /** Resolve the helper of the exact selected overload, including the packed rest parameter. */
+    static Method findDefaultMethod(Method method, int maskCount) {
+        Class<?>[] types = Arrays.copyOf(method.getParameterTypes(), method.getParameterCount() + maskCount);
+        Arrays.fill(types, method.getParameterCount(), types.length, int.class);
+        try {
+            Method helper = method.getDeclaringClass().getMethod(DefaultMaskUtils.getMaskedName(method.getName()), types);
+            return helper.isSynthetic() ? helper : null;
+        } catch (NoSuchMethodException e) {
+            return null;
+        }
     }
 
     /**
@@ -284,16 +285,23 @@ final class MemberApiUtils {
      */
     private static int getCost(Object arg, String argType, Class<?> type) {
         Class<?> targetType = getWrapperClass(type);
-        if (targetType.descriptorString().equals(argType)) {
+        if (type.descriptorString().equals(argType)) {
             // The caller declares the same type
             return 0;
+        }
+        if (argType != null && argType.length() == 1 && type.isPrimitive() && arg instanceof Number number) {
+            int distance = NUMBER_TYPES.indexOf(targetType) - NUMBER_TYPES.indexOf(number.getClass());
+            if (distance > 0) {
+                return distance;
+            }
         }
         if (arg == null || arg == FunctionApiUtils.OMITTED) {
             return type.isPrimitive() ? COST_LOSS : COST_SUPER_TYPE;
         }
         Object object = ObjectApiUtils.unwrap(arg);
         if (targetType.isInstance(arg) || targetType.isInstance(object)) {
-            return targetType == object.getClass() ? 1 : targetType == Object.class ? 2 * COST_SUPER_TYPE : COST_SUPER_TYPE;
+            int boxing = argType != null && (argType.length() == 1) != type.isPrimitive() ? COST_ADAPTATION : 0;
+            return boxing + (targetType == object.getClass() ? 1 : targetType == Object.class ? 2 * COST_SUPER_TYPE : COST_SUPER_TYPE);
         }
         Object value = ObjectApiUtils.toValue(object);
         if (value != object && targetType.isInstance(value)) {
@@ -515,7 +523,8 @@ final class MemberApiUtils {
         Class<?> clazz = object.getClass();
         Field field = findProperty(clazz, name).field;
         try {
-            if (field != null && (!field.isSynthetic() || field.get(object) != null)) {
+            if (field != null && (!field.isSynthetic() || field.get(object) != null
+                    || object instanceof IndexedValue indexed && indexed.swc4j$getIndexedMembers().containsKey(name))) {
                 return true;
             }
         } catch (IllegalAccessException e) {
@@ -528,12 +537,35 @@ final class MemberApiUtils {
                 && indexedValue.swc4j$getIndexedMembers().containsKey(name);
     }
 
+    /** Does the interface require only a numeric length? */
+    private static boolean isLengthInterface(Class<?> type) {
+        boolean getter = false;
+        for (Method method : type.getMethods()) {
+            SourceName member = getSourceName(method);
+            if (member.isOptional || !Modifier.isAbstract(method.getModifiers())) {
+                continue;
+            }
+            if (member.isMethod() || !"length".equals(member.name)) {
+                return false;
+            }
+            if (method.getReturnType() != void.class) {
+                Class<?> result = getWrapperClass(method.getReturnType());
+                if (result != Object.class && !Number.class.isAssignableFrom(result)) {
+                    return false;
+                }
+                getter = true;
+            }
+        }
+        return getter;
+    }
+
     /**
      * Can an object be used as an interface that its class does not implement.
      */
     private static boolean isAdaptable(Object object, Class<?> type) {
         return type.isInterface() && (FunctionApiUtils.isFunction(object) ? FunctionApiUtils.isFunctionType(type)
-                : SOURCE_NAMES.get(type).isPresent() && ObjectApiUtils.isAdaptable(object));
+                : SOURCE_NAMES.get(type).isPresent() && (ObjectApiUtils.isAdaptable(object)
+                || ObjectApiUtils.hasLength(object) && isLengthInterface(type)));
     }
 
     /**

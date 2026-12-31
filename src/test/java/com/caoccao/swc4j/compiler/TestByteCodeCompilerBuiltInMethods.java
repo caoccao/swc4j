@@ -338,6 +338,93 @@ public class TestByteCodeCompilerBuiltInMethods extends BaseTestCompilePrograms 
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testJsonCollectionValues(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { ArrayList } from "java.util";
+                class A extends ArrayList<int> {
+                  toJSON() {
+                    return 5;
+                  }
+                }
+                function f() {
+                  return JSON.stringify(new A());
+                }""")).isEqualTo("5");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface L {
+                  length: int;
+                }
+                function f() {
+                  let a: L = ["a"];
+                  return JSON.stringify({ a: 5, b: 1 }, a);
+                }""")).isEqualTo("{\"a\":5}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                enum E {
+                  A = 2,
+                }
+                function f() {
+                  return JSON.stringify({ x: 1 }, null, E.A);
+                }""")).isEqualTo("{\n  \"x\": 1\n}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface L {
+                  length: int;
+                }
+                function f() {
+                  let l: L = "  ";
+                  return JSON.stringify({ x: 1 }, null, l);
+                }""")).isEqualTo("{\n  \"x\": 1\n}");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testJsonFunctionRootAndBigIntSelector(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x: any = {};
+                  x.toJSON = () => () => 3;
+                  return JSON.stringify(x) === "null";
+                }""")).isEqualTo(false);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a = () => 3;
+                  return JSON.stringify(a) === "undefined";
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let a: any = { "5": 7 };
+                  return JSON.stringify(a, [5n]);
+                }""")).isEqualTo("{}");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testJsonReplacerAfterDeletion(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x: any = {};
+                  let o: any = { a: 1, b: 2 };
+                  let r = JSON.stringify(o, (k: string, v: any) => {
+                    if (k === "a") delete o.b;
+                    if (k === "b") return 9;
+                    return v;
+                  });
+                  return r;
+                }""")).isEqualTo("{\"a\":1,\"b\":9}");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  let x: any = (k: string, v: any) => v;
+                  let s = "";
+                  let p: any = { a: 1, b: 2 };
+                  let r = JSON.stringify(p, (k: string, v: any) => {
+                    s += k;
+                    if (k === "a") delete p.b;
+                    return v;
+                  });
+                  return s;
+                }""")).isEqualTo("ab");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testListLength(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "n.Test", """
                 import { ArrayList } from "java.util";

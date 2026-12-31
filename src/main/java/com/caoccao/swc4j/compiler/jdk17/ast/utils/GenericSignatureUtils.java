@@ -18,6 +18,7 @@ package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsType;
 import com.caoccao.swc4j.ast.stmt.Swc4jAstTsInterfaceDecl;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsArrayType;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsExprWithTypeArgs;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsParenthesizedType;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
@@ -51,9 +52,6 @@ public final class GenericSignatureUtils {
         if (ConstantJavaType.ABBR_VOID.equals(descriptor)) {
             throw getException(compiler, constraint,
                     "The constraint of the type parameter " + typeParam.getName().getSym() + " cannot be void");
-        }
-        if (TypeConversionUtils.isArrayDescriptor(descriptor)) {
-            return ConstantJavaType.LJAVA_LANG_OBJECT;
         }
         String signature = getTypeSignature(compiler, constraint, typeVariables);
         // The first bound is a class, which is empty if there is only an interface
@@ -144,6 +142,11 @@ public final class GenericSignatureUtils {
     private static String getTypeSignature(
             ByteCodeCompiler compiler, ISwc4jAstTsType tsType, Map<String, String> typeVariables)
             throws Swc4jByteCodeCompilerException {
+        if (tsType instanceof Swc4jAstTsArrayType array) {
+            String component = compiler.getTypeResolver().mapTsTypeToDescriptor(array.getElemType());
+            return "[" + (TypeConversionUtils.isPrimitiveType(component) ? component
+                    : getTypeSignature(compiler, array.getElemType(), typeVariables));
+        }
         if (tsType instanceof Swc4jAstTsParenthesizedType parenthesizedType) {
             return getTypeSignature(compiler, parenthesizedType.getTypeAnn(), typeVariables);
         }

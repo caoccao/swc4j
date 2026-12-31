@@ -21,6 +21,7 @@ import com.caoccao.swc4j.exceptions.JsRangeError;
 import com.caoccao.swc4j.exceptions.JsTypeError;
 
 import java.lang.reflect.Array;
+import java.lang.reflect.Modifier;
 import java.math.BigInteger;
 import java.util.*;
 
@@ -43,14 +44,15 @@ public final class ObjectApiUtils {
      *
      * @param target  the object literal
      * @param members the members of the spread object by name
+     * @param valueType the boxed type of extra entries, or null for untyped entries
      */
-    public static void addMembers(IndexedValue target, Map<Object, Object> members) {
+    public static void addMembers(IndexedValue target, Map<Object, Object> members, Class<?> valueType) {
         Map<Object, Object> indexedMembers = target.swc4j$getIndexedMembers();
         members.forEach((name, value) -> {
             if (MemberApiUtils.isDeclared(target, (String) name)) {
                 indexedMembers.putIfAbsent(name, null);
             } else {
-                indexedMembers.put(name, value);
+                indexedMembers.put(name, toElement(value, valueType));
             }
         });
     }
@@ -63,6 +65,17 @@ public final class ObjectApiUtils {
      */
     public static void addName(IndexedValue target, String name) {
         target.swc4j$getIndexedMembers().putIfAbsent(name, null);
+    }
+
+    /** A write creates an absent property even if the value is null. */
+    public static void markPresent(Object target, String name, Object presence) {
+        if (target instanceof IndexedValue indexed) {
+            if (presence == null) {
+                indexed.swc4j$getIndexedMembers().remove(name);
+            } else {
+                addName(indexed, name);
+            }
+        }
     }
 
     /**
@@ -132,14 +145,16 @@ public final class ObjectApiUtils {
         if (object == null) {
             return;
         }
-        if (!(object instanceof Map<?, ?>) && (object instanceof List<?> || object.getClass().isArray()
-                || !isInstance(object))) {
+        if (!(object instanceof Map<?, ?> || object instanceof List<?> || object instanceof String)
+                && !object.getClass().isArray() && !isInstance(object)) {
             throw new ClassCastException("Cannot spread " + object.getClass().getName() + " in an object");
         }
         // A map never has two forms of the same key
         Collection<?> keys = object instanceof Map<?, ?> map ? new ArrayList<>(map.keySet()) : getKeys(object);
         for (Object key : keys) {
-            if (excludedNames.isEmpty() || !excludedNames.contains(toText(key))) {
+            if (!excludedNames.contains(toText(key)) && (object instanceof Map<?, ?> map ? map.containsKey(key)
+                    : object instanceof List<?> || object instanceof String || object.getClass().isArray()
+                    || hasOwnMember(object, key))) {
                 Object value = object instanceof Map<?, ?> map ? map.get(key) : getMember(object, key);
                 boolean isReplaced = !replacedNames.isEmpty() && replacedNames.contains(toText(key));
                 target.put(keyType == null ? key : keyType == String.class ? toText(key) : toKey(key, keyType),
@@ -166,6 +181,9 @@ public final class ObjectApiUtils {
             Object otherKey = map.containsKey(actualKey) ? null : getOtherKey(map, actualKey);
             map.remove(otherKey == null ? actualKey : otherKey);
         } else if (target instanceof List<?> list) {
+            if (LENGTH.equals(toValue(key))) {
+                throw FunctionApiUtils.getTypeError("Cannot delete list length");
+            }
             int index = toIndex(key);
             if (index >= 0 && index < list.size()) {
                 list.remove(index);
@@ -184,6 +202,11 @@ public final class ObjectApiUtils {
                 ? new NullPointerException("Cannot access member " + key + " of null")
                 : new ClassCastException("Cannot set member " + key + ", because " + object.getClass().getName()
                 + " has no such member that can be assigned");
+    }
+
+    /** A collection subclass may declare a method in addition to its indexed elements. */
+    public static Object getCollectionMethod(Object value, String name) {
+        return MemberApiUtils.hasMethod(value, name) ? new MethodValue(value, name) : null;
     }
 
     /**
@@ -230,13 +253,13 @@ public final class ObjectApiUtils {
             return otherKey == null ? entry : map.get(otherKey);
         }
         if (object instanceof List<?> list) {
-            return LENGTH.equals(key) ? list.size() : ArrayListApiUtils.get(list, toIndex(key));
+            return LENGTH.equals(toValue(key)) ? list.size() : ArrayListApiUtils.get(list, toIndex(key));
         }
         if (object instanceof String string) {
-            return LENGTH.equals(key) ? string.length() : StringApiUtils.characterAtOrNull(string, toIndex(key));
+            return LENGTH.equals(toValue(key)) ? string.length() : StringApiUtils.characterAtOrNull(string, toIndex(key));
         }
         if (object != null && object.getClass().isArray()) {
-            return LENGTH.equals(key) ? Array.getLength(object) : Array.get(object, toIndex(key));
+            return LENGTH.equals(toValue(key)) ? Array.getLength(object) : Array.get(object, toIndex(key));
         }
         if (object instanceof Throwable throwable && key instanceof String name) {
             switch (name) {
@@ -275,6 +298,9 @@ public final class ObjectApiUtils {
      * be numbers.
      */
     private static Object getOtherKey(Map<?, ?> map, Object key) {
+        if (map instanceof NumericRecord) {
+            return null;
+        }
         Object firstKey = map.isEmpty() ? null : map.keySet().iterator().next();
         if (firstKey instanceof Number || firstKey instanceof Character) {
             Object numericKey = toKey(key, firstKey.getClass());
@@ -347,9 +373,24 @@ public final class ObjectApiUtils {
      */
     public static Iterable<String> getVisitedKeys(Object value) {
         List<String> keys = getKeys(value);
-        Object object = unwrap(value);
+        Object object = toValue(value);
         return object instanceof String ? keys : () -> keys.stream().filter(key -> object instanceof List<?> list
                 ? isIndex(key, list.size()) : object.getClass().isArray() || hasOwnMember(object, key)).iterator();
+    }
+
+    /** Check the required members of a generated class before exposing a structural view. */
+    public static void checkMembers(Object object, Class<?> type) {
+        if (!(object instanceof EnumValue) && MemberApiUtils.isDeclaredInTypeScript(object.getClass()) && !object.getClass().isSynthetic()
+                && !FunctionApiUtils.isFunction(object) && MemberApiUtils.isDeclaredInTypeScript(type)) {
+            for (var method : type.getMethods()) {
+                var member = MemberApiUtils.getSourceName(method);
+                if (Modifier.isAbstract(method.getModifiers()) && !member.isIndex()
+                        && !member.isOptional() && !hasMember(member.name(), object)) {
+                    throw FunctionApiUtils.getTypeError(object.getClass().getName() + " lacks required member "
+                            + member.name() + " of " + type.getName());
+                }
+            }
+        }
     }
 
     /**
@@ -359,6 +400,7 @@ public final class ObjectApiUtils {
      * @return true for a string, a list, an array and all objects that can be used as other interfaces
      */
     public static boolean hasLength(Object object) {
+        object = toValue(object);
         return object instanceof String || object instanceof List<?> || object.getClass().isArray() || isAdaptable(object);
     }
 
@@ -370,14 +412,14 @@ public final class ObjectApiUtils {
      * @return true : yes, false : no
      */
     public static boolean hasMember(Object key, Object value) {
-        Object object = unwrap(value);
+        Object object = toValue(value);
         if (object instanceof Map<?, ?> map) {
             Object actualKey = normalizeKey(key);
             Object otherKey = map.containsKey(actualKey) ? actualKey : getOtherKey(map, actualKey);
             return otherKey != null && map.containsKey(otherKey);
         }
         if (object instanceof List<?> list) {
-            return isIndex(key, list.size()) || isListMember(key);
+            return isIndex(key, list.size()) || isListMember(toValue(key));
         }
         if (object instanceof String string) {
             return isIndex(key, string.length());
@@ -442,7 +484,7 @@ public final class ObjectApiUtils {
     }
 
     private static boolean isListMember(Object key) {
-        return LENGTH.equals(key) || key instanceof String name && ArrayListApiUtils.isMethod(name);
+        return LENGTH.equals(toValue(key)) || key instanceof String name && ArrayListApiUtils.isMethod(name);
     }
 
     /**
@@ -471,7 +513,7 @@ public final class ObjectApiUtils {
             Object otherKey = map.containsKey(actualKey) ? null : getOtherKey(map, actualKey);
             ((Map<Object, Object>) map).put(otherKey == null ? actualKey : otherKey, value);
         } else if (target instanceof List<?> list) {
-            if (LENGTH.equals(key)) {
+            if (LENGTH.equals(toValue(key))) {
                 ArrayListApiUtils.setLength((List<Object>) list, value);
             } else {
                 ArrayListApiUtils.set((List<Object>) list, toIndex(key), value);
@@ -574,36 +616,62 @@ public final class ObjectApiUtils {
      * @return the numeric key, or the key itself if it is no number of this type
      */
     public static Object toKey(Object key, Class<?> type) {
+        key = toValue(key);
+        if (type == Character.class) {
+            return key instanceof String text && text.length() == 1 ? (Object) text.charAt(0) : key;
+        }
+        if (type == Long.class || type == Integer.class || type == Short.class || type == Byte.class) {
+            long value;
+            if (key instanceof String text) {
+                try {
+                    value = Long.parseLong(text);
+                } catch (NumberFormatException e) {
+                    return key;
+                }
+                if (!Long.toString(value).equals(text)) {
+                    return key;
+                }
+            } else if (key instanceof Long || key instanceof Integer || key instanceof Short || key instanceof Byte) {
+                value = ((Number) key).longValue();
+            } else if (key instanceof Number number) {
+                double d = number.doubleValue();
+                if (d < -0x1p63 || d >= 0x1p63 || d != Math.rint(d)) {
+                    return key;
+                }
+                value = (long) d;
+            } else {
+                return key;
+            }
+            if (type == Long.class) {
+                return value;
+            }
+            if (type == Integer.class && (int) value == value) {
+                return (int) value;
+            }
+            if (type == Short.class && (short) value == value) {
+                return (short) value;
+            }
+            if (type == Byte.class && (byte) value == value) {
+                return (byte) value;
+            }
+            return key;
+        }
         double number;
-        if (key instanceof EnumValue enumValue) {
-            return toKey(enumValue.getEnumValue(), type);
-        } else if (key instanceof Number numericKey) {
-            number = numericKey.doubleValue();
-        } else {
-            String text = key instanceof String string ? string : "";
+        if (key instanceof Number numeric) {
+            number = numeric.doubleValue();
+        } else if (key instanceof String text) {
             try {
                 number = Double.parseDouble(text);
             } catch (NumberFormatException e) {
-                return type == Character.class && text.length() == 1 ? (Object) text.charAt(0) : key;
+                return key;
             }
             if (!JsNumberUtils.toString(number).equals(text)) {
                 return key;
             }
-        }
-        // Both zeros are the same key
-        number += 0.0;
-        if (type == Double.class) {
-            return number;
-        }
-        if (type == Float.class) {
-            return (float) number;
-        }
-        if (number != Math.rint(number) || type == Character.class) {
+        } else {
             return key;
         }
-        return type == Long.class ? (Object) (long) number : number != (int) number ? key
-                : type == Short.class ? (Object) (short) number
-                : type == Byte.class ? (Object) (byte) number : type == Integer.class ? (Object) (int) number : key;
+        return type == Double.class ? (Object) (number + 0.0) : type == Float.class ? (Object) (float) (number + 0.0) : key;
     }
 
     /**
@@ -651,7 +719,7 @@ public final class ObjectApiUtils {
         if (object != null && (object instanceof List<?> || object.getClass().isArray())) {
             return toText(object, ",", outerLists);
         }
-        return object != null && object.getClass() == LinkedHashMap.class ? "[object Object]" : String.valueOf(object);
+        return object != null && (object.getClass() == LinkedHashMap.class || object instanceof NumericRecord) ? "[object Object]" : String.valueOf(object);
     }
 
     /**

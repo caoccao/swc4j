@@ -17,7 +17,10 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.ast.clazz.Swc4jAstComputedPropName;
+import com.caoccao.swc4j.ast.clazz.Swc4jAstKeyValueProp;
 import com.caoccao.swc4j.ast.enums.Swc4jAstVarDeclKind;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstObjectLit;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstObjectPatProp;
@@ -42,6 +45,7 @@ import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
 
@@ -59,6 +63,51 @@ public final class PatternExtractionUtils {
     private static final ElementType OBJECT = new ElementType(ConstantJavaType.LJAVA_LANG_OBJECT, null);
 
     private PatternExtractionUtils() {
+    }
+
+    /** Check known elements before destructuring erases their literal types. */
+    public static void checkConstants(ByteCodeCompiler compiler, ISwc4jAstPat pattern, ISwc4jAstExpr value)
+            throws Swc4jByteCodeCompilerException {
+        var expr = AstUtils.stripParentheses(value);
+        if (pattern instanceof Swc4jAstAssignPat assign) {
+            checkConstants(compiler, assign.getLeft(), expr);
+        } else if (pattern instanceof Swc4jAstArrayPat array
+                && expr instanceof Swc4jAstArrayLit literal) {
+            var items = LiteralTypeUtils.getElements(compiler, literal.getElems());
+            for (int i = 0; i < Math.min(items.size(), array.getElems().size()) && !items.get(i).isRepeated(); i++) {
+                if (items.get(i).expr() != null && array.getElems().get(i).isPresent()) {
+                    checkConstants(compiler, array.getElems().get(i).get(), items.get(i).expr());
+                }
+            }
+        } else if (pattern instanceof Swc4jAstObjectPat object
+                && expr instanceof Swc4jAstObjectLit literal) {
+            var members = new HashMap<String, ISwc4jAstExpr>();
+            for (var prop : literal.getProps()) {
+                if (prop instanceof Swc4jAstKeyValueProp pair && AstUtils.extractMemberName(prop) != null) {
+                    members.put(AstUtils.extractMemberName(prop), pair.getValue());
+                } else {
+                    members.clear();
+                }
+            }
+            for (var prop : object.getProps()) {
+                if (prop instanceof Swc4jAstAssignPatProp assign) {
+                    var item = members.get(assign.getKey().getId().getSym());
+                    if (item != null) {
+                        checkConstants(compiler, assign.getKey(), item);
+                    }
+                } else if (prop instanceof Swc4jAstKeyValuePatProp pair) {
+                    var item = members.get(AstUtils.extractPropertyName(pair.getKey()));
+                    if (item != null) {
+                        checkConstants(compiler, pair.getValue(), item);
+                    }
+                }
+            }
+        } else if (pattern instanceof Swc4jAstBindingIdent || pattern instanceof ISwc4jAstExpr) {
+            var location = ValueLocation.ofTarget(compiler, pattern);
+            if (location != null) {
+                LiteralTypeUtils.checkConstant(compiler, expr, location.getElementType());
+            }
+        }
     }
 
     private static void addBindingIdents(ISwc4jAstPat pat, List<Swc4jAstBindingIdent> bindingIdents) {

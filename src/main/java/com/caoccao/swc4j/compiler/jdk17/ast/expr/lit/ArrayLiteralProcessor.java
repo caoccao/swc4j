@@ -88,6 +88,15 @@ public final class ArrayLiteralProcessor extends BaseAstProcessor<Swc4jAstArrayL
         String targetType = returnTypeInfo == null ? null : TypeConversionUtils.getReturnDescriptor(returnTypeInfo);
         GenericTypeInfo genericTypeInfo = returnTypeInfo == null ? null : returnTypeInfo.genericTypeInfo();
         List<Optional<Swc4jAstExprOrSpread>> elems = arrayLit.getElems();
+        if (genericTypeInfo != null && genericTypeInfo.isTuple()) {
+            var elements = LiteralTypeUtils.getElements(compiler, elems);
+            int min = (int) elements.stream().filter(element -> !element.isRepeated()).count();
+            boolean fixed = min == elements.size();
+            if (!genericTypeInfo.isPossibleLength(min, fixed ? min : Integer.MAX_VALUE)) {
+                throw new Swc4jByteCodeCompilerException(getSourceCode(), arrayLit, "Invalid tuple length " + min);
+            }
+            genericTypeInfo = genericTypeInfo.forLength(fixed ? min : -1);
+        }
         // A literal next to elements with a type gets their type
         GenericTypeInfo.ElementType contextType = genericTypeInfo != null ? null : inferContextType(arrayLit);
         if (TypeConversionUtils.isArrayDescriptor(targetType)) {

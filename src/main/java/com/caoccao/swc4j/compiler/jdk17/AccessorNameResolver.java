@@ -37,6 +37,7 @@ import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
 import com.caoccao.swc4j.compiler.utils.ScoreUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
+import java.lang.reflect.Modifier;
 import java.util.*;
 
 /**
@@ -203,18 +204,31 @@ final class AccessorNameResolver {
         Group group = getGroup(typeInfo);
         boolean isAccessor = group.interfaces.stream().flatMap(interfaceInfo ->
                 interfaceInfo.getProperties().entrySet().stream()).anyMatch(entry -> {
-            MethodInfo accessor = pats.isEmpty() ? entry.getValue().getter()
-                    : pats.size() == 1 ? entry.getValue().setter() : null;
-            return accessor != null && accessor.methodName().equals(jvmName) && group.members.contains(entry.getKey());
+            PropertyInfo property = entry.getValue();
+            boolean getter = property.getter() != null && property.getter().methodName().equals(jvmName)
+                    && (pats.isEmpty() || compiler.getTypeResolver().isOmittable(pats, 0));
+            boolean setter = property.setter() != null && property.setter().methodName().equals(jvmName)
+                    && (pats.size() == 1 || pats.size() > 1 && compiler.getTypeResolver().isOmittable(pats, 1));
+            return group.members.contains(entry.getKey()) && (getter || setter);
         });
-        if (!isAccessor && !isFinalMethod(compiler, jvmName, pats)) {
-            return jvmName;
+        return isAccessor || isFinalMethod(compiler, jvmName, pats)
+                ? JvmNameUtils.getInternalName("method " + jvmName) : jvmName;
+    }
+
+    /** Reserve inherited final methods before assigning the shared names of interface accessors. */
+    void reserveInheritedMethods(ISwc4jAstExpr parent) throws Swc4jByteCodeCompilerException {
+        JavaTypeInfo type = compiler.getTypeResolver().resolveClass(AstUtils.extractQualifiedName(parent));
+        if (type != null && !type.isDeclaredInTypeScript()) {
+            Class<?> clazz = compiler.getMemory().getClassResolver().resolveOrNull(type.getInternalName().replace('/', '.'));
+            Group group = groups.computeIfAbsent("", key -> new Group());
+            for (; clazz != null; clazz = clazz.getSuperclass()) {
+                for (var method : clazz.getDeclaredMethods()) {
+                    if (Modifier.isFinal(method.getModifiers())) {
+                        group.methods.add(new JvmMethod(method.getName(), method.getParameterCount()));
+                    }
+                }
+            }
         }
-        String otherName = jvmName + "$";
-        while (group.methods.contains(new JvmMethod(otherName, pats.size()))) {
-            otherName += "$";
-        }
-        return otherName;
     }
 
     /**

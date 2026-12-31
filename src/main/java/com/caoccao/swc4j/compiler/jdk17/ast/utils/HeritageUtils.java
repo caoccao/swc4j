@@ -22,10 +22,11 @@ import com.caoccao.swc4j.ast.ts.Swc4jAstTsExprWithTypeArgs;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.TypeParameterScope;
 import com.caoccao.swc4j.compiler.memory.JavaTypeInfo;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
-import java.util.List;
+import java.util.*;
 import java.util.stream.Stream;
 
 /**
@@ -58,7 +59,8 @@ public final class HeritageUtils {
         checkTypeArguments(compiler, expr, parentTypeInfo, expr.getTypeArgs().map(typeArgs ->
                 typeArgs.getParams()).orElse(List.of()));
         List<GenericTypeInfo.ElementType> typeArguments =
-                compiler.getTypeResolver().toTypeArguments(expr.getTypeArgs());
+                complete(compiler, expr, parentTypeInfo,
+                        compiler.getTypeResolver().toTypeArguments(expr.getTypeArgs()));
         if (typeInfo.getParentTypeInfos().stream().noneMatch(parent -> parent.getInternalName().equals(parentName))) {
             typeInfo.addParentTypeInfo(parentTypeInfo);
             typeInfo.setParentTypeArguments(parentName, typeArguments);
@@ -105,6 +107,74 @@ public final class HeritageUtils {
             throw getException(compiler, ast, "The type " + typeInfo.getInternalName().replace('/', '.') + " needs "
                     + (minCount == maxCount ? "" : minCount + " to ") + maxCount + " type arguments, but got "
                     + typeArgs.size());
+        }
+    }
+
+    public static List<GenericTypeInfo.ElementType> complete(
+            ByteCodeCompiler compiler, ISwc4jAst ast, JavaTypeInfo typeInfo, List<GenericTypeInfo.ElementType> supplied)
+            throws Swc4jByteCodeCompilerException {
+        return typeInfo == null || !typeInfo.isDeclaredInTypeScript() ? supplied
+                : complete(compiler, ast, typeInfo.getTypeParams(), supplied);
+    }
+
+    /** Expand defaults in declaration order. An absent argument list retains raw or inferred types. */
+    public static List<GenericTypeInfo.ElementType> complete(
+            ByteCodeCompiler compiler, ISwc4jAst ast, List<?> parameters, List<GenericTypeInfo.ElementType> supplied)
+            throws Swc4jByteCodeCompilerException {
+        if (supplied.isEmpty() || supplied.size() == parameters.size()) {
+            return supplied;
+        }
+        if (supplied.size() > parameters.size()) {
+            throw getException(compiler, ast, "Expected at most " + parameters.size() + " type arguments, but got " + supplied.size());
+        }
+        List<GenericTypeInfo.ElementType> types = new ArrayList<>(supplied);
+        TypeParameterScope scope = new TypeParameterScope();
+        for (Object parameter : parameters) {
+            if (parameter instanceof Swc4jAstTsTypeParam param) {
+                scope.addTypeParameter(param.getName().getSym(), null);
+            }
+        }
+        var context = compiler.getMemory().getCompilationContext();
+        context.pushTypeParameterScope(scope);
+        try {
+            for (int i = 0; i < parameters.size(); i++) {
+                if (!(parameters.get(i) instanceof Swc4jAstTsTypeParam param)
+                        || i >= types.size() && param.getDefault().isEmpty()) {
+                    throw getException(compiler, ast, "Missing type argument " + (i + 1));
+                }
+                if (i >= types.size()) {
+                    types.add(compiler.getTypeResolver().toElementType(param.getDefault().get()));
+                }
+                scope.setTypeArgument(param.getName().getSym(), types.get(i));
+            }
+        } finally {
+            if (!scope.isEmpty()) {
+                context.popTypeParameterScope();
+            }
+        }
+        return types;
+    }
+
+    /** Compare each shared ancestor in the context of the path leading to it. */
+    public static void checkAncestors(ByteCodeCompiler compiler, ISwc4jAst ast, JavaTypeInfo typeInfo,
+                                      Map<String, List<GenericTypeInfo.ElementType>> seen,
+                                      Map<Object, GenericTypeInfo.ElementType> substitutions)
+            throws Swc4jByteCodeCompilerException {
+        for (JavaTypeInfo parent : typeInfo.getParentTypeInfos()) {
+            String name = parent.getInternalName();
+            var arguments = typeInfo.getParentTypeArguments(name).stream()
+                    .map(type -> type.substitute(substitutions)).toList();
+            var previous = seen.putIfAbsent(name, arguments);
+            if (previous != null && !previous.equals(arguments)) {
+                throw getException(compiler, ast, "Conflicting type arguments for ancestor " + parent.getAlias());
+            }
+            if (previous == null && parent.isDeclaredInTypeScript()) {
+                Map<Object, GenericTypeInfo.ElementType> next = new HashMap<>();
+                for (int i = 0; i < arguments.size(); i++) {
+                    next.put(parent.getTypeParams().get(i), arguments.get(i));
+                }
+                checkAncestors(compiler, ast, parent, seen, next);
+            }
         }
     }
 

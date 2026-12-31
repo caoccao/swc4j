@@ -230,7 +230,7 @@ public final class GenericTypeInfo {
      */
     public GenericTypeInfo asNullable() {
         return withTraits(new Traits(
-                true, traits.isReadonly, traits.requiredParameterCount, traits.hasRest, traits.numberNames));
+                true, traits.isReadonly, traits.requiredParameterCount, traits.restIndex, traits.numberNames, traits.undefinedOnly));
     }
 
     /**
@@ -240,7 +240,7 @@ public final class GenericTypeInfo {
      */
     public GenericTypeInfo asReadonly() {
         return withTraits(new Traits(
-                traits.isNullable, true, traits.requiredParameterCount, traits.hasRest, traits.numberNames));
+                traits.isNullable, true, traits.requiredParameterCount, traits.restIndex, traits.numberNames, traits.undefinedOnly));
     }
 
     private void collectVariables(Set<Object> variables, Set<GenericTypeInfo> visitedTypes) {
@@ -301,7 +301,7 @@ public final class GenericTypeInfo {
         List<ElementType> types = typeInfo.elementTypes.get();
         return switch (typeInfo.kind) {
             case ARRAY, RECORD -> types.get(0);
-            case TUPLE -> types.stream().allMatch(type -> type.type().equals(types.get(0).type())
+            case TUPLE -> !types.isEmpty() && types.stream().allMatch(type -> Objects.equals(type.type(), types.get(0).type())
                     && Objects.equals(type.withoutLiterals(), types.get(0).withoutLiterals()))
                     ? new ElementType(types.get(0).type(), types.get(0).withoutLiterals()) : null;
             default -> null;
@@ -317,7 +317,30 @@ public final class GenericTypeInfo {
     public ElementType getElementType(int index) {
         GenericTypeInfo typeInfo = resolve();
         List<ElementType> types = typeInfo.elementTypes.get();
+        int rest = typeInfo.traits.restIndex;
+        if (rest >= 0 && index >= rest) {
+            return rest == types.size() - 1 ? types.get(rest) : getElementType();
+        }
         return typeInfo.kind != Kind.TUPLE ? getElementType() : index < types.size() ? types.get(index) : null;
+    }
+
+    /** Resolve both ends of a tuple once the length of the literal is known. */
+    public GenericTypeInfo forLength(int length) {
+        int rest = traits.restIndex;
+        if (rest < 0 || length < 0) {
+            return this;
+        }
+        List<ElementType> types = getElementTypes();
+        int suffix = types.size() - rest - 1;
+        List<ElementType> expanded = new ArrayList<>();
+        for (int i = 0; i < length; i++) {
+            expanded.add(types.get(i < rest ? i : i < length - suffix ? rest : types.size() - length + i));
+        }
+        return ofTuple(expanded).withLength(length, -1);
+    }
+
+    public boolean hasRest() {
+        return traits.restIndex >= 0;
     }
 
     /**
@@ -519,7 +542,7 @@ public final class GenericTypeInfo {
         GenericTypeInfo typeInfo = resolve();
         int requiredCount = typeInfo.traits.requiredParameterCount;
         return typeInfo.kind != Kind.TUPLE || requiredCount < 0 || maxCount >= requiredCount
-                && (typeInfo.traits.hasRest || minCount <= typeInfo.elementTypes.get().size());
+                && (typeInfo.traits.restIndex >= 0 || minCount <= typeInfo.elementTypes.get().size());
     }
 
     /**
@@ -598,12 +621,12 @@ public final class GenericTypeInfo {
      * Get the same tuple type with the number of its elements.
      *
      * @param requiredCount the number of the elements that are not optional
-     * @param hasRest       true if other elements can follow
+     * @param restIndex     the repeated element, or -1
      * @return the information
      */
-    public GenericTypeInfo withLength(int requiredCount, boolean hasRest) {
+    public GenericTypeInfo withLength(int requiredCount, int restIndex) {
         return withTraits(new Traits(
-                traits.isNullable, traits.isReadonly, requiredCount, hasRest, traits.numberNames));
+                traits.isNullable, traits.isReadonly, requiredCount, restIndex, traits.numberNames, traits.undefinedOnly));
     }
 
     /**
@@ -613,8 +636,8 @@ public final class GenericTypeInfo {
      * @return the information
      */
     public GenericTypeInfo withNumberNames(Set<String> names) {
-        return withTraits(new Traits(traits.isNullable, traits.isReadonly, traits.requiredParameterCount, traits.hasRest,
-                Set.copyOf(names)));
+        return withTraits(new Traits(traits.isNullable, traits.isReadonly, traits.requiredParameterCount, traits.restIndex,
+                Set.copyOf(names), traits.undefinedOnly));
     }
 
     /**
@@ -625,7 +648,17 @@ public final class GenericTypeInfo {
      */
     public GenericTypeInfo withRequiredParameterCount(int count) {
         return withTraits(new Traits(
-                traits.isNullable, traits.isReadonly, count, traits.hasRest, traits.numberNames));
+                traits.isNullable, traits.isReadonly, count, traits.restIndex, traits.numberNames, traits.undefinedOnly));
+    }
+
+    /** A null JVM value of this type represents undefined. */
+    public boolean isUndefinedOnly() {
+        return traits.undefinedOnly;
+    }
+
+    public GenericTypeInfo withUndefined() {
+        return withTraits(new Traits(traits.isNullable, traits.isReadonly, traits.requiredParameterCount,
+                traits.restIndex, traits.numberNames, true));
     }
 
     private GenericTypeInfo withTraits(Traits newTraits) {
@@ -729,17 +762,19 @@ public final class GenericTypeInfo {
      * @param isReadonly             true if the elements or the members of the value cannot change
      * @param requiredParameterCount the number of the arguments that a call of a function needs, or the number of the
      *                               elements that a tuple needs, -1 if it is not known
-     * @param hasRest                true if a tuple can have more elements than the ones whose types are known
+     * @param restIndex              the repeated element, or -1
      * @param numberNames            the names of the members that are integers in an object literal. The Java type of such a
      *                               member is not known, because it can get a fraction later.
+     * @param undefinedOnly          true if a null value can only represent undefined
      */
     private record Traits(
             boolean isNullable,
             boolean isReadonly,
             int requiredParameterCount,
-            boolean hasRest,
-            Set<String> numberNames) {
-        private static final Traits NONE = new Traits(false, false, -1, false, Set.of());
+            int restIndex,
+            Set<String> numberNames,
+            boolean undefinedOnly) {
+        private static final Traits NONE = new Traits(false, false, -1, -1, Set.of(), false);
     }
 
     /**

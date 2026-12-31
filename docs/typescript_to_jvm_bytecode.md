@@ -34,7 +34,7 @@ This feature provides a compiler that:
 - String literals as member names, and the return type `this`
 - Index signatures, e.g. `[k: string]: any`, which allow members that the class does not declare
 - Access modifiers (`public`, `private`, `protected`)
-- Generics. The class files use type erasure, but the compiler knows the type arguments, e.g. `new Box<number>(1).get()` is a `double`, also if they are inferred from the arguments. This includes Java classes such as `HashMap<string, number>`
+- Generics. The class files use type erasure, but the compiler knows the type arguments, e.g. `new Box<number>(1).get()` is a `double`, also if they are inferred from the arguments. This includes Java classes such as `HashMap<string, number>`. An explicit type argument list can omit trailing parameters with defaults. Multiple paths to the same parent must agree on the expanded arguments
 - Extend Java standard library classes (e.g., `java.util.ArrayList`, `java.lang.Exception`), whose protected members the class and its arrow functions can use
 - Named and anonymous class expressions. A class that uses the variables around it can only be instantiated directly, e.g. `new (class { ... })()`
 - Cross-namespace class instantiation with qualified names (`new com.math.Adder()`)
@@ -92,7 +92,7 @@ This feature provides a compiler that:
 - Strings (basic, escape sequences, character literals)
 - Booleans (`true`, `false`)
 - `null`
-- BigInt (compiled to `BigInteger`, also the type `bigint`). A shift or a power whose result has more than 2^30 bits throws a `RangeError`
+- BigInt (compiled to `BigInteger`, also the type `bigint`). A shift or a power whose result has more than 2^30 bits throws a `RangeError`. Unary plus preserves a BigInt. Mixing a BigInt with a floating-point operand in arithmetic, powers or shifts is a type error, including when a value has type `any`
 - `undefined`, which is `null`, `NaN` and `Infinity`
 - Regular expressions, which are translated to Java patterns with the meaning that they have in JavaScript. Constructs without a Java equivalent are errors
 - Arrays
@@ -105,10 +105,10 @@ This feature provides a compiler that:
 - The call of an optional method that an object does not have throws a `TypeError`. `o.m?.()` is `undefined`
 - Interface extends (single and multiple)
 - Optional properties of a primitive type, whose accessors have the wrapper type, because the value can be `undefined`, e.g. `x?: int` becomes `Integer getX()`. An optional property that an object does not have can be assigned later
-- An accessor whose name is taken, e.g. for the property `X` next to `x`, or for `x` next to the method `getX()`, gets the name `get$X()` or `get$x()`, and the next free one with more `$` if this one is taken as well. A property has the same name in all interfaces of a program and in the classes that extend each other. If a class has a method with the name of an accessor that it inherits from an interface, the method gets the name `getX$()`
-- The final methods of `java.lang.Object` cannot be overridden, so a method `notify()` or `notifyAll()` gets the name `notify$()` or `notifyAll$()`, and the property `class` the accessor `get$class()`
+- An accessor whose name is taken, e.g. for the property `X` next to `x`, or for `x` next to the method `getX()`, gets the name `get$X()` or `get$x()`, and the next free one with more `$` if this one is taken as well. A property has the same name in all interfaces of a program and in the classes that extend each other. When a class method or one of its default overloads conflicts with an inherited property accessor, the compiler gives the method a reserved JVM name
+- The compiler also reserves JVM names for methods that conflict with final methods of `java.lang.Object`. A program can declare both `notify()` and `notify$()`. The property `class` uses the accessor `get$class()`
 - An interface that only requires a numeric `length` accepts strings, lists and arrays
-- Interfaces with an index signature
+- Interfaces with an index signature still require their named members. Extra entries use the index value type and can be deleted. Required properties cannot be deleted
 - TypeScript enums compiled to Java enums with `getValue()`, `values()`, `valueOf()` and `fromValue()`. The values are strings or fit into an `int`. In expressions, conditions, `typeof`, text, JSON and as keys, a member is used as its value, so members with the same value are equal, and `0` and `""` are false. The members of a string enum have the methods and the characters of strings, e.g. in a `for-of` loop. A number that is assigned to an enum becomes the member with this value. If there is none, this throws a `RangeError`
 - `using` declarations (resource management)
 - Destructuring patterns (array, object, rest)
@@ -376,11 +376,11 @@ Specialized processors for each AST node type:
 
 **Conditions:** `if`, loops, `!`, `&&`, `||` and `? :` follow JavaScript. `null`, `0`, `NaN`, `""` and `false` are false, also as wrapper types.
 
-**Objects:** An object literal without an interface type is a `LinkedHashMap`. Its keys are strings, and `Record<number, V>` has numbers as keys, which `o[1]` and `o["1"]` both find. `for-in` and `JSON.stringify()` write integer keys first, as in JavaScript. Spreads, `for-in` and `JSON.stringify()` use the public fields of an instance, but no accessors and no methods. A spread reads each member once and in the order of the object, a later member replaces an earlier one, and the new object has all members of the other one, also if its interface does not declare them. `JSON.stringify()` calls `toJSON(key)` if the object has this method, before the replacer gets the value. A list as the replacer selects the members and their order. Members are read as soon as they are written, and the ones that are left out are not read. An optional property that is not in the object literal and has no value does not exist for them and for `in`. The fields of a class always exist, so `undefined` is written as `null`.
+**Objects:** An object literal without an interface type is a `LinkedHashMap`. Its keys are strings, and `Record<number, V>` has numbers as keys, which `o[1]` and `o["1"]` both find. Numeric records keep their key type when empty and treat both signs of zero as one key. `for-in` and `JSON.stringify()` write integer keys first, as in JavaScript. Spreads, `for-in` and `JSON.stringify()` use the public fields of an instance, but no accessors and no methods. Spread and object rest copy enumerable indexes of lists and strings. They read each member once in key order and skip keys deleted before their turn. A later member replaces an earlier one. The copy keeps extra members even when its interface does not declare them. `JSON.stringify()` calls `toJSON(key)` if the object has this method, before the replacer gets the value. A list as the replacer selects the members and their order. A function at the root produces the text `"undefined"`. Members are read as soon as they are written, and the ones that are left out are not read. Optional properties appear in creation order. An absent optional property is skipped and `in` returns false. Assigning explicit `null` to a nullable optional property creates it. The fields of a class always exist, so `undefined` is written as `null`.
 
 **Errors:** `new Error("m")` creates a `JsError`, whose `name` and `message` can be assigned. Exceptions of the JVM are errors, too: `e instanceof Error` is true for them, a `NullPointerException` and a `ClassCastException` are a `TypeError`, and an `ArithmeticException` is a `RangeError`. `JSON.parse()` throws a `SyntaxError`.
 
-**Lists:** An array literal without an array type is an `ArrayList`. As in JavaScript, reading an absent element and removing from an empty list return `null`, and setting an element or `length` after the end fills the gap with `null`. A `length` that is negative or no integer throws a `RangeError`. `in` finds the indexes, `length` and the methods of a list, and `l["1"]` is an element, but `l["01"]` is not. An empty element, e.g. in `[1, , 3]`, is `null`. The callbacks of `map()`, `filter()`, `reduce()` and other methods can take the index and the list, and the result of a predicate can have any type. The size of a Java array such as `int[]` is fixed.
+**Lists:** An array literal without an array type is an `ArrayList`. As in JavaScript, reading an absent element and removing from an empty list return `null`, and setting an element or `length` after the end fills the gap with `null`. A `length` that is negative or no integer throws a `RangeError`. `in` finds the indexes, `length` and the methods of a list, and `l["1"]` is an element, but `l["01"]` is not. An empty element, e.g. in `[1, , 3]`, is `null`. The callbacks of `map()`, `filter()`, `reduce()` and other methods can take the index and the list, and the result of a predicate can have any type. An out-of-range index in `with()` throws a `RangeError`. Writing a non-index list property other than `length` or deleting `length` throws a `TypeError`. A tuple initializer must fit the declared length. Reading a required tuple position removed by a list operation throws a `RangeError`. The size of a Java array such as `int[]` is fixed.
 
 ## Testing
 
@@ -419,7 +419,7 @@ If you get a compilation exception:
 - **"is used before it has a value"**: Initialize the variable on every path
 - **"does not fit the type"**: Use a larger type, or a cast with `as` if the value may change
 - **"is not one of the values"**: A constant is assigned to a type such as `0 | 1` or `"a" | "b"` that does not contain it
-- **"type arguments, but got"**: An interface or a class is extended with too few or too many type arguments
+- **"type arguments, but got"**: An explicit type argument list has too few or too many arguments
 - **"is not accessible here"**: A private or protected member of another class is used
 - **"Duplicate declaration"**: Two classes, interfaces, enums, variables or parameters of a scope have the same name
 - **"cannot be converted to"**: Use a cast with `as`, or a variable of a fitting type
