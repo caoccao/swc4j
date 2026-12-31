@@ -13,13 +13,13 @@ This document outlines the implementation plan for supporting all 7 unary operat
 - ✅ **TypeOf (`typeof`)** - Implemented with primitive/wrapper/object handling
 - ✅ **Void (`void`)** - Implemented with side-effect evaluation and null return
 
-**Implementation File:** [UnaryExpressionProcessor.java](../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/UnaryExpressionProcessor.java)
+**Implementation File:** [UnaryExpressionProcessor.java](../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/UnaryExpressionProcessor.java)
 **Test Files:**
-- [TestCompileUnaryExprBang.java](../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/TestCompileUnaryExprBang.java) (Bang operator - 15 tests, all passing ✅)
-- [TestCompileUnaryExprMinus.java](../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/TestCompileUnaryExprMinus.java) (Minus operator - 30 tests, all passing ✅)
-- [TestCompileUnaryExprPlus.java](../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/TestCompileUnaryExprPlus.java) (Plus operator - 21 tests, all passing ✅)
+- [TestCompileUnaryExprBang.java](../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/unaryexpr/TestCompileUnaryExprBang.java) (Bang operator - 15 tests, all passing ✅)
+- [TestCompileUnaryExprMinus.java](../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/unaryexpr/TestCompileUnaryExprMinus.java) (Minus operator - 30 tests, all passing ✅)
+- [TestCompileUnaryExprPlus.java](../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/unaryexpr/TestCompileUnaryExprPlus.java) (Plus operator - 21 tests, all passing ✅)
 - Additional test files to be created for other operators
-**Enum Definition:** [Swc4jAstUnaryOp.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/enums/Swc4jAstUnaryOp.java)
+**Enum Definition:** [Swc4jAstUnaryOp.java](../../../../src/main/java/com/caoccao/swc4j/ast/enums/Swc4jAstUnaryOp.java)
 
 ---
 
@@ -182,7 +182,7 @@ const b: boolean = false
 **Current Implementation Status:** ✅ Implemented
 - ✅ ArrayList element removal: `delete arr[index]`
 - ✅ Map entry removal: `delete map[key]` (Map/HashMap/LinkedHashMap)
-- ❌ Object property deletion: `delete obj.prop` (not supported in Java)
+- ✅ Object property deletion: `delete obj.prop` for objects without a class, maps and values of an unknown type. The field of a class instance cannot be deleted
 - ❌ Array element deletion (Java arrays): throws error (correct)
 
 **JavaScript Behavior:**
@@ -441,7 +441,8 @@ ixor                    // Stack: [value ^ -1] = ~value
 **Edge Cases:**
 - ❗ Integer types (byte, short, int) - all promoted to int, result is int
 - ❗ Long type - separate lxor instruction
-- ❗ Floating-point types - should throw error (bitwise ops on floats not meaningful)
+- ❗ `double` (`number`) - converted to an `int` modulo 2^32, result is a `double`
+- ❗ `float` - should throw error (bitwise ops on floats not meaningful)
 - ❗ Boolean type - should throw error (use logical NOT `!` instead)
 - ❗ Character type - treated as unsigned int (char is 16-bit unsigned in Java)
 - ❗ Wrapper types - must unbox first

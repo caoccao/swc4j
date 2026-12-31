@@ -40,29 +40,29 @@ class Circle implements IShape {
 ```
 
 **Implementation Files:**
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/clazz/ClassProcessor.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/clazz/ClassMethodProcessor.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/clazz/PrivateMethodProcessor.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ClassCollector.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/clazz/ClassDeclProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/clazz/ClassProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/clazz/ClassMethodProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/clazz/PrivateMethodProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ClassCollector.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/clazz/ClassDeclProcessor.java`
 
 **Test Files:**
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassBasic.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassInheritance.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassAbstract.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassImplements.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassConstructor.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassFields.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassStatic.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassStaticBlock.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassAccessibility.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassPrivateFields.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassPrivateMethod.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassGenerics.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassStaticMembers.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassWithoutNamespace.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassBasic.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassInheritance.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassAbstract.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassImplements.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassConstructor.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassFields.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassStatic.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassStaticBlock.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassAccessibility.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassPrivateFields.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassPrivateMethod.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassGenerics.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassStaticMembers.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/TestCompileAstClassWithoutNamespace.java`
 
-**AST Definition:** [Swc4jAstClass.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/clazz/Swc4jAstClass.java)
+**AST Definition:** [Swc4jAstClass.java](../../../../src/main/java/com/caoccao/swc4j/ast/clazz/Swc4jAstClass.java)
 
 ---
 
@@ -115,7 +115,7 @@ public class Swc4jAstClass extends Swc4jAst {
 ### Current State
 
 Class tests are already split under
-`src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/clazz/`.
+`src/test/java/com/caoccao/swc4j/compiler/ast/clazz/clazz/`.
 Use those files as the source of truth for current coverage.
 
 ### Proposed Split
@@ -379,7 +379,7 @@ Decorators are intentionally not supported. The JVM bytecode compilation targets
 
 **Status:** IMPLEMENTED
 
-JVM generics use type erasure - generic type parameters are replaced with Object (or their constraint type) at runtime.
+JVM generics use type erasure - generic type parameters are replaced with Object (or their constraint type) at runtime. The compiler knows the type arguments and converts the values, e.g. `new Box<number>(1).get()` is the `double` `1.0`.
 
 - Type parameter declaration - IMPLEMENTED
 - Type parameter scope tracking during compilation - IMPLEMENTED
@@ -502,8 +502,9 @@ Test coverage in `TestCompileAstClassGenerics.java`: 8 tests
 15. **Shadowing Inherited Field**
     ```typescript
     class A { value: int = 1 }
-    class B extends A { value: int = 2 }  // Shadows A.value
+    class B extends A { value: int = 2 }  // Assigns 2 to A.value
     ```
+    Both classes share one field, as in JavaScript. `super.value` and the methods of `A` see the value `2`. The types have to fit, and an accessor cannot replace a field.
 
 ### Abstract Class Edge Cases
 
@@ -1253,7 +1254,7 @@ Field:
 
 1. **Nested Classes**: Inner classes may have limited support
 2. **Decorators**: Intentionally not supported
-3. **Generics**: Fully supported with type erasure (type parameters erase to Object or constraint type)
+3. **Generics**: Fully supported with type erasure (type parameters erase to Object or constraint type). Type arguments are checked and used at compile time, declared or inferred
 4. **Private Fields (#)**: ES2022 private fields fully supported (both instance and static)
 5. **Private Methods (#)**: ES2022 private methods fully supported (both instance and static)
 6. **Static Blocks**: Explicit static blocks (`static { ... }`) fully supported

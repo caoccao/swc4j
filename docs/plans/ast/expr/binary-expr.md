@@ -19,10 +19,10 @@ This document outlines the implementation plan for supporting all 25 binary oper
 - ✅ **BitAnd (`&`)** - Fully implemented with type widening and bitwise AND operation
 - ✅ **BitOr (`|`)** - Fully implemented with type widening and bitwise OR operation
 - ✅ **BitXor (`^`)** - Fully implemented with type widening and bitwise XOR operation
-- ✅ **EqEq (`==`)** - Fully implemented with primitive value equality and Objects.equals() for objects
-- ✅ **EqEqEq (`===`)** - Fully implemented, identical to EqEq in Java (both use value equality)
+- ✅ **EqEq (`==`)** - Fully implemented with primitive value equality and identity for objects. A BigInt is equal to a number with the same value
+- ✅ **EqEqEq (`===`)** - Fully implemented like EqEq, but a BigInt is not equal to a number
 - ✅ **NotEq (`!=`)** - Fully implemented with inverted logic from EqEq
-- ✅ **NotEqEq (`!==`)** - Fully implemented, identical to NotEq in Java
+- ✅ **NotEqEq (`!==`)** - Fully implemented with inverted logic from EqEqEq
 - ✅ **Lt (`<`)** - Fully implemented with primitive comparisons using if_icmpge/ifge for branching
 - ✅ **LtEq (`<=`)** - Fully implemented with primitive comparisons using if_icmpgt/ifgt for branching
 - ✅ **Gt (`>`)** - Fully implemented with primitive comparisons using if_icmple/ifle for branching
@@ -34,9 +34,9 @@ This document outlines the implementation plan for supporting all 25 binary oper
 - ✅ All 22 operations above have BigInt support using BigInteger methods
 - ✅ **All special operations complete**
 
-**Implementation File:** [BinaryExpressionProcessor.java](../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/BinaryExpressionProcessor.java)  
-**Test File:** [TestCompileBinExpr.java](../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/TestCompileBinExpr.java)  
-**Enum Definition:** [Swc4jAstBinaryOp.java](../../src/main/java/com/caoccao/javet/swc4j/ast/enums/Swc4jAstBinaryOp.java)
+**Implementation File:** [BinaryExpressionProcessor.java](../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/BinaryExpressionProcessor.java)  
+**Test Files:** [binexpr](../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/binexpr)  
+**Enum Definition:** [Swc4jAstBinaryOp.java](../../../../src/main/java/com/caoccao/swc4j/ast/enums/Swc4jAstBinaryOp.java)
 
 ---
 
@@ -316,8 +316,8 @@ case Add -> {
 **Operations:** BitAnd (`&`), BitOr (`|`), BitXor (`^`), LShift (`<<`), RShift (`>>`), ZeroFillRShift (`>>>`)
 
 **Implementation Strategy:**
-- **Type constraint:** Bitwise operations work on integers only
-- **JavaScript semantics:** Converts operands to 32-bit signed integers (ToInt32)
+- **`int` and `long`:** Bitwise operations have the rules of Java
+- **`double` (`number`):** Converts the operands to 32-bit signed integers (ToInt32) and the result to a `double`. The result of `>>>` is unsigned
 - Implement conversion: float/double → int (truncate, mask to 32-bit)
 - No type widening: Always operates on `int` or `long`
 
@@ -337,7 +337,7 @@ code.iand(); // Mask to 32-bit
 - **Float/double operands:** Must convert to int32 (JavaScript ToInt32 behavior)
 - **Shift amount masking:** `x << 33` same as `x << 1` (only lower 5 bits used for int, 6 bits for long)
 - **ZeroFillRShift on negative:** `>>>` treats number as unsigned (fills with 0)
-- **Long vs int:** Should bitwise ops promote to long, or always use int?
+- **Long vs int:** Bitwise ops promote to `long` if an operand is a declared `long`. A literal such as `0xffffffff` is a `number` otherwise
 
 **JavaScript ToInt32 Algorithm:**
 1. Convert to number
@@ -690,7 +690,7 @@ code.invokestatic(
 
 ## Test Coverage Requirements
 
-Following the pattern in [TestCompileBinExpr.java](../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/TestCompileBinExpr.java), each operation needs:
+Following the pattern in the [binexpr tests](../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/binexpr), each operation needs:
 
 ### Basic Type Tests (per operation)
 - [ ] All primitive types: byte, short, int, long, float, double, char
@@ -969,12 +969,12 @@ Enhance `CodeBuilder`:
 
 ## References
 
-- **Current Implementation:** [BinaryExpressionProcessor.java](../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/BinaryExpressionProcessor.java)
-- **Test Suite:** [TestCompileBinExpr.java](../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/TestCompileBinExpr.java)
-- **Enum Definition:** [Swc4jAstBinaryOp.java](../../src/main/java/com/caoccao/javet/swc4j/ast/enums/Swc4jAstBinaryOp.java)
-- **Type Utilities:** [ByteCodeTypeUtils.java](../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/utils/ByteCodeTypeUtils.java)
-- **String Utilities:** [ByteCodeStringUtils.java](../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/utils/ByteCodeStringUtils.java)
-- **Main Documentation:** [typescript_to_jvm_bytecode.md](../../typescript_to_jvm_bytecode.md)
+- **Current Implementation:** [BinaryExpressionProcessor.java](../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/BinaryExpressionProcessor.java)
+- **Test Suite:** [binexpr](../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/binexpr)
+- **Enum Definition:** [Swc4jAstBinaryOp.java](../../../../src/main/java/com/caoccao/swc4j/ast/enums/Swc4jAstBinaryOp.java)
+- **Type Utilities:** [TypeConversionUtils.java](../../../../src/main/java/com/caoccao/swc4j/compiler/utils/TypeConversionUtils.java)
+- **String Utilities:** [StringApiUtils.java](../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/utils/StringApiUtils.java)
+- **Main Documentation:** [typescript_to_jvm_bytecode.md](../../../typescript_to_jvm_bytecode.md)
 - **ECMAScript Spec:** [ECMA-262 Binary Operators](https://tc39.es/ecma262/#sec-binary-operators)
 - **JVM Spec:** [JVM Instruction Set](https://docs.oracle.com/javase/specs/jvms/se17/html/jvms-6.html)
 

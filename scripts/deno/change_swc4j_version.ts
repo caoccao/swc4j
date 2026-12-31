@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2024-2026. caoccao.com Sam Cao
+* Copyright (c) 2024-2027. caoccao.com Sam Cao
 * All rights reserved.
 
 * Licensed under the Apache License, Version 2.0 (the "License")
@@ -90,6 +90,10 @@ class ChangeSwc4jVersion {
     ])
     this._change('rust/Cargo.lock', [
       /name = "swc4j"\nversion = "(?<version>\d+\.\d+\.\d+)"/ig,
+      /name = "swc_ext"\nversion = "(?<version>\d+\.\d+\.\d+)"/ig,
+    ])
+    this._change('rust/src/swc_ext/Cargo.toml', [
+      /name = "swc_ext"\nversion = "(?<version>\d+\.\d+\.\d+)"/ig,
     ])
     this._change('rust/src/core.rs', [
       /str = "(?<version>\d+\.\d+\.\d+)";/ig,
@@ -100,17 +104,17 @@ class ChangeSwc4jVersion {
     this._change('scripts/deno/copy_swc4j_lib.ts', [
       /VERSION = "(?<version>\d+\.\d+\.\d+)"/ig,
     ])
-    this._change('src/main/java/com/caoccao/javet/swc4j/Swc4jLibLoader.java', [
+    this._change('src/main/java/com/caoccao/swc4j/Swc4jLibLoader.java', [
       /LIB_VERSION = "(?<version>\d+\.\d+\.\d+)"/ig,
     ])
-    this._change('src/test/java/com/caoccao/javet/swc4j/TestSwc4j.java', [
+    this._change('src/test/java/com/caoccao/swc4j/TestSwc4j.java', [
       /isEqualTo\("(?<version>\d+\.\d+\.\d+)"/ig,
     ])
-    this._change('src/test/java/com/caoccao/javet/swc4j/TestSwc4jNative.java', [
+    this._change('src/test/java/com/caoccao/swc4j/TestSwc4jNative.java', [
       /isEqualTo\("(?<version>\d+\.\d+\.\d+)"/ig,
     ])
   }
 }
 
-const changeSwc4jVersion = new ChangeSwc4jVersion('2.4.0', '2.4.0');
+const changeSwc4jVersion = new ChangeSwc4jVersion('3.0.0', '3.0.0');
 changeSwc4jVersion.change()

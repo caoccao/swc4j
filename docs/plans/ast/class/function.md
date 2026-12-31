@@ -40,25 +40,25 @@ class A {
 ```
 
 **Implementation Files:**
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/clazz/ClassMethodProcessor.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/clazz/PrivateMethodProcessor.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/stmt/FunctionDeclarationProcessor.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ClassCollector.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/VariableAnalyzer.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/TypeResolver.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/clazz/ClassMethodProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/clazz/PrivateMethodProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/stmt/FunctionDeclarationProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ClassCollector.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/VariableAnalyzer.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/TypeResolver.java`
 
 **Test Files:**
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionBasic.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionParams.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionVarargs.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionReturnTypes.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionTypeInference.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionComplexInference.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionOverloading.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionDefaultParams.java`
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionWithoutClass.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionBasic.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionParams.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionVarargs.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionReturnTypes.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionTypeInference.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionComplexInference.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionOverloading.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionDefaultParams.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionWithoutClass.java`
 
-**AST Definition:** [Swc4jAstFunction.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/clazz/Swc4jAstFunction.java)
+**AST Definition:** [Swc4jAstFunction.java](../../../../src/main/java/com/caoccao/swc4j/ast/clazz/Swc4jAstFunction.java)
 
 ---
 
@@ -111,7 +111,7 @@ public class Swc4jAstParam extends Swc4jAst {
 ### Current State
 
 Function tests are already split under
-`src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/function/`.
+`src/test/java/com/caoccao/swc4j/compiler/ast/clazz/function/`.
 Use those files as the source of truth for current coverage.
 
 ### Proposed Split
@@ -177,7 +177,8 @@ Use those files as the source of truth for current coverage.
 - Default parameter with primitive value
 - Default parameter with expression
 - Default parameter after required parameter
-- Default parameter before required (error)
+- Default parameter before required, which `undefined` selects
+- Optional parameter before required (error)
 - Default parameter with null
 - Default parameter referencing previous parameter
 
@@ -366,11 +367,11 @@ function helper(): int {
 - Scoping ensures functions from different files don't leak into each other
 
 **Implementation Files:**
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/stmt/FunctionDeclarationProcessor.java`
-- `src/main/java/com/caoccao/javet/swc4j/compiler/memory/ScopedStandaloneFunctionRegistry.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/stmt/FunctionDeclarationProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/memory/ScopedStandaloneFunctionRegistry.java`
 
 **Test Files:**
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionWithoutClass.java`
+- `src/test/java/com/caoccao/swc4j/compiler/ast/clazz/function/TestCompileAstFunctionWithoutClass.java`
 
 ---
 
@@ -1261,7 +1262,7 @@ return   // void
   - `ClassCollector.java`: Registers overload method signatures so type inference resolves calls that omit defaulted parameters
 - Proper type handling: Each overload generates correct bytecode for its default value type (e.g., double literals generate dconst/ldc2_w, not integer constants)
 - Works for instance methods, static methods, and standalone functions
-- Includes validation that required parameters cannot follow default parameters
+- Includes validation that required parameters cannot follow optional parameters
 - Test coverage in `TestCompileAstFunctionDefaultParams.java` and `TestCompileAstFunctionWithoutClass.java`
 
 **Standalone Functions (Phase 11) Implementation (2026-01-26):**

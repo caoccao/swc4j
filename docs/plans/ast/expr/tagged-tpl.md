@@ -192,7 +192,7 @@ public final class TemplateStringsArray {
 
 **Example:**
 ```typescript
-import { TemplateStringsArray } from "com.caoccao.javet.swc4j.compiler.jdk17.ast.utils"
+import { TemplateStringsArray } from "com.caoccao.swc4j.compiler.jdk17.ast.utils"
 namespace com {
   export class A {
     tag(strings: TemplateStringsArray, value: String): String {

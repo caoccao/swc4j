@@ -13,11 +13,11 @@ while (i < 10) { /* body */ }
 while (true) { /* infinite loop */ }
 ```
 
-**Implementation File:** `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/stmt/WhileStatementProcessor.java` (to be created)
+**Implementation File:** `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/stmt/WhileStatementProcessor.java` (to be created)
 
-**Test File:** `src/test/java/com/caoccao/javet/swc4j/compiler/ast/stmt/whilestmt/TestCompileAstWhileStmt*.java` (to be created)
+**Test File:** `src/test/java/com/caoccao/swc4j/compiler/ast/stmt/whilestmt/TestCompileAstWhileStmt*.java` (to be created)
 
-**AST Definition:** [Swc4jAstWhileStmt.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/stmt/Swc4jAstWhileStmt.java)
+**AST Definition:** [Swc4jAstWhileStmt.java](../../../../src/main/java/com/caoccao/swc4j/ast/stmt/Swc4jAstWhileStmt.java)
 
 ---
 

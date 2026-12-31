@@ -11,7 +11,7 @@ WebAssemble(''); // WebAssemble() is deleted.
 The following example shows how to update the to be deleted identifier list.
 
 ```java
-JavetSanitizerOptions options = JavetSanitizerOptions.Default.toClone()
+SanitizerOptions options = SanitizerOptions.Default.toClone()
 options.getToBeDeletedIdentifierList().remove("WebAssemble");
 options.getToBeDeletedIdentifierList().add("Promise");
 options.seal();

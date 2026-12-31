@@ -610,4 +610,4 @@ There are just 4 visit methods with exactly the same body, and the rest of evalu
 
 In this tutorial we've learned how to write a JavaScript deobfuscate plugin. It's possible to implement all kinds of JavaScript obfuscators or deobfuscators with the power of swc4j plugin system.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/tutorials/Tutorial08Deobfuscate.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/tutorials/Tutorial08Deobfuscate.java).

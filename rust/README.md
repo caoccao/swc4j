@@ -1,6 +1,8 @@
 # swc4j Rust Library
 
-The swc4j Rust Library is the native library that wraps SWC and Deno AST providing the compilation and bundling features.
+The swc4j Rust Library is the native library that wraps SWC providing the compilation and bundling features.
+
+It calls swc through `swc_ext` in `src/swc_ext`, a crate that belongs to swc4j and is part of the Cargo workspace here. `swc_ext` adds parsing with token capture, transpiling, code generation, and error messages on top of the swc crates, which it pins to one consistent set. Upgrade them together.
 
 This doc is a guide to how to build this library.
 

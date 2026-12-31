@@ -84,7 +84,7 @@ Create a **scope-based registry** similar to `ScopedTypeRegistry` that manages J
 
 #### Data Structure
 
-**Location**: `src/main/java/com/caoccao/javet/swc4j/compiler/memory/ScopedJavaClassRegistry.java`
+**Location**: `src/main/java/com/caoccao/swc4j/compiler/memory/ScopedJavaClassRegistry.java`
 
 ```java
 public final class ScopedJavaClassRegistry {
@@ -375,7 +375,7 @@ public void testImportIsolationBetweenFiles() throws Exception {
 **Must be implemented FIRST** before Phase 1.
 
 #### 0.1 Create ScopedJavaClassRegistry
-**Location**: `src/main/java/com/caoccao/javet/swc4j/compiler/memory/ScopedJavaClassRegistry.java`
+**Location**: `src/main/java/com/caoccao/swc4j/compiler/memory/ScopedJavaClassRegistry.java`
 
 - Implement stack-based scope management (like `ScopedTypeRegistry`)
 - Add `enterScope()` method to push new scope
@@ -453,7 +453,7 @@ ByteCodeCompiler(ByteCodeCompilerOptions options) {
 ```
 
 #### 0.6 Add Unit Tests for ScopedJavaClassRegistry
-**Location**: `src/test/java/com/caoccao/javet/swc4j/compiler/memory/TestScopedJavaClassRegistry.java`
+**Location**: `src/test/java/com/caoccao/swc4j/compiler/memory/TestScopedJavaClassRegistry.java`
 
 Test cases:
 - `testEnterExitScope()` - Verify scope depth changes
@@ -465,7 +465,7 @@ Test cases:
 - `testClear()` - Verify clear resets to initial state
 
 #### 0.7 Add Integration Tests for File Isolation
-**Location**: `src/test/java/com/caoccao/javet/swc4j/compiler/TestJavaImportIsolation.java`
+**Location**: `src/test/java/com/caoccao/swc4j/compiler/TestJavaImportIsolation.java`
 
 Test cases:
 - Test that imports don't leak between files
@@ -476,7 +476,7 @@ Test cases:
 ### Phase 1: Import Declaration Processing
 
 #### 1.1 Create ImportDeclProcessor
-**Location**: `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ImportDeclProcessor.java`
+**Location**: `src/main/java/com/caoccao/swc4j/compiler/jdk17/ImportDeclProcessor.java`
 
 **Responsibilities**:
 - Process `Swc4jAstImportDecl` nodes from the AST
@@ -610,7 +610,7 @@ Map<String, byte[]> compileProgram(ISwc4jAstProgram<?> program) throws Swc4jByte
 ### Phase 2: Member Expression Type Inference
 
 #### 2.1 Enhance TypeResolver
-**Location**: `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/TypeResolver.java`
+**Location**: `src/main/java/com/caoccao/swc4j/compiler/jdk17/TypeResolver.java`
 
 Update `inferTypeFromExpr` to recognize imported Java classes:
 
@@ -703,7 +703,7 @@ private String getMethodDescriptor(Method method) {
 ### Phase 3: Static Method Call Generation
 
 #### 3.1 Create JavaStaticMethodCallGenerator
-**Location**: `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/JavaStaticMethodCallGenerator.java`
+**Location**: `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/JavaStaticMethodCallGenerator.java`
 
 **Responsibilities**:
 - Detect calls to Java static methods (e.g., `Math.floor(x)`)

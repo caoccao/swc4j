@@ -20,15 +20,15 @@ This document outlines the implementation plan for supporting update expressions
 - ✅ **Class Field Access (`this.value++`)** - IMPLEMENTED (getfield/putfield)
 - ✅ **Multi-dimensional Arrays** - IMPLEMENTED
 
-**Implementation File:** `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/UpdateExpressionProcessor.java`
+**Implementation File:** `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/UpdateExpressionProcessor.java`
 
-**Test File:** `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/TestCompileAstUpdateExpr.java`
+**Test File:** `src/test/java/com/caoccao/swc4j/compiler/ast/expr/TestCompileAstUpdateExpr.java`
 
 **Tests Passing:** 86/86 tests ✅ (81 positive + 5 error cases)
 
-**AST Definition:** [Swc4jAstUpdateExpr.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/expr/Swc4jAstUpdateExpr.java)
+**AST Definition:** [Swc4jAstUpdateExpr.java](../../../../src/main/java/com/caoccao/swc4j/ast/expr/Swc4jAstUpdateExpr.java)
 
-**Enum Definition:** [Swc4jAstUpdateOp.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/enums/Swc4jAstUpdateOp.java)
+**Enum Definition:** [Swc4jAstUpdateOp.java](../../../../src/main/java/com/caoccao/swc4j/ast/enums/Swc4jAstUpdateOp.java)
 
 ---
 

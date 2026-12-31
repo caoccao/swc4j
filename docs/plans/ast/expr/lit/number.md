@@ -6,19 +6,19 @@ This document outlines the implementation plan for supporting JavaScript/TypeScr
 
 **Current Status:** 🟢 **FULLY IMPLEMENTED** (66 passing tests across 6 files)
 
-**Implementation File:** ✅ [NumberLiteralProcessor.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/lit/NumberLiteralProcessor.java)
+**Implementation File:** ✅ [NumberLiteralProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/lit/NumberLiteralProcessor.java)
 
 **Test Files:** ✅ **66 tests across 6 files** (Phases 1, 2, 3, 5, 6 complete)
-- [TestCompileAstNumberInt.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/number/TestCompileAstNumberInt.java) - 15 tests
-- [TestCompileAstNumberLong.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/number/TestCompileAstNumberLong.java) - 12 tests
-- [TestCompileAstNumberFloat.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/number/TestCompileAstNumberFloat.java) - 8 tests
-- [TestCompileAstNumberDouble.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/number/TestCompileAstNumberDouble.java) - 7 tests
-- [TestCompileAstNumberSmallIntegers.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/number/TestCompileAstNumberSmallIntegers.java) - 12 tests
-- [TestCompileAstNumberBoxed.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/number/TestCompileAstNumberBoxed.java) - 12 tests
+- [TestCompileAstNumberInt.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/number/TestCompileAstNumberInt.java) - 15 tests
+- [TestCompileAstNumberLong.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/number/TestCompileAstNumberLong.java) - 12 tests
+- [TestCompileAstNumberFloat.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/number/TestCompileAstNumberFloat.java) - 8 tests
+- [TestCompileAstNumberDouble.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/number/TestCompileAstNumberDouble.java) - 7 tests
+- [TestCompileAstNumberSmallIntegers.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/number/TestCompileAstNumberSmallIntegers.java) - 12 tests
+- [TestCompileAstNumberBoxed.java](../../../../../src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/number/TestCompileAstNumberBoxed.java) - 12 tests
 
-**Original Test File:** [TestCompileAstNumber.java](../../../../../src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/TestCompileAstNumber.java) (35 tests - preserved)
+**Original Test File:** TestCompileAstNumber.java (35 tests), which was split into the files above
 
-**AST Definition:** [Swc4jAstNumber.java](../../../../../src/main/java/com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstNumber.java)
+**AST Definition:** [Swc4jAstNumber.java](../../../../../src/main/java/com/caoccao/swc4j/ast/expr/lit/Swc4jAstNumber.java)
 
 ---
 

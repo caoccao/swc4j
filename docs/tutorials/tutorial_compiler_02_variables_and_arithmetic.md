@@ -125,4 +125,4 @@ System.out.println("10 + 3 * 4 - 20 / 5 = " + result);
 
 In this tutorial we've learned how to declare typed variables, perform integer and floating-point arithmetic, and combine multiple operators in a single expression. The compiler generates standard JVM bytecode instructions (`iadd`, `imul`, `dmul`, etc.) for each operation.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/compiler/tutorials/TutorialCompiler02VariablesAndArithmetic.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/compiler/tutorials/TutorialCompiler02VariablesAndArithmetic.java).

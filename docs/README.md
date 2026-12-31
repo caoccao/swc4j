@@ -123,6 +123,8 @@ See: [Custom Library Loading](features/custom_library_loading.md)
 
 See [release_notes.md](release_notes.md) for version history, new features, and breaking changes.
 
+To upgrade from v2, see [Migrate from v2 to v3](migration/migrate_from_v2_to_v3.md).
+
 ## Getting Help
 
 1. **Check the documentation** - Most common questions are covered here

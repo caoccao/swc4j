@@ -1,0 +1,258 @@
+/*
+ * Copyright (c) 2026-2027. caoccao.com Sam Cao
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.caoccao.swc4j.compiler.ast.stmt.dowhilestmt;
+
+import com.caoccao.swc4j.compiler.BaseTestCompileSuite;
+import com.caoccao.swc4j.compiler.JdkVersion;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+
+/**
+ * Test suite for nested do-while loops (Phase 5)
+ * Tests nested do-while, do-while in while/for, and vice versa
+ */
+public class TestCompileAstDoWhileStmtNested extends BaseTestCompileSuite {
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDoWhileInFor(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      for (let i: int = 0; i < 3; i++) {
+                        let j: int = 0
+                        do {
+                          sum++
+                          j++
+                        } while (j < 2)
+                      }
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(6);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDoWhileInWhile(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      let i: int = 0
+                      while (i < 3) {
+                        let j: int = 0
+                        do {
+                          sum++
+                          j++
+                        } while (j < 2)
+                        i++
+                      }
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(6);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testForInDoWhile(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      let i: int = 0
+                      do {
+                        for (let j: int = 0; j < 2; j++) {
+                          sum++
+                        }
+                        i++
+                      } while (i < 3)
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(6);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testNestedDoWhile(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      let i: int = 0
+                      do {
+                        let j: int = 0
+                        do {
+                          sum++
+                          j++
+                        } while (j < 3)
+                        i++
+                      } while (i < 3)
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(9);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testNestedDoWhileWithBreak(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      let i: int = 0
+                      do {
+                        let j: int = 0
+                        do {
+                          sum++
+                          if (sum >= 5) {
+                            break
+                          }
+                          j++
+                        } while (j < 3)
+                        i++
+                      } while (i < 5)
+                      return sum
+                    }
+                  }
+                }""");
+        // Inner break only exits inner loop, outer continues
+        // First outer: sum = 1, 2, 3 (j=0,1,2)
+        // Second outer: sum = 4, 5 (break), then i=2
+        // Continue with i=2,3,4: sum increments once each = 8 total
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(8);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testNestedDoWhileWithComplexCondition(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      let i: int = 0
+                      do {
+                        let j: int = 0
+                        do {
+                          sum = sum + i + j
+                          j++
+                        } while (j < 2 && sum < 20)
+                        i++
+                      } while (i < 5 && sum < 10)
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(16);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testNestedDoWhileWithContinue(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      let i: int = 0
+                      do {
+                        let j: int = 0
+                        do {
+                          j++
+                          if (j == 2) {
+                            continue
+                          }
+                          sum++
+                        } while (j < 3)
+                        i++
+                      } while (i < 3)
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(6);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testTripleNestedDoWhile(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      let i: int = 0
+                      do {
+                        let j: int = 0
+                        do {
+                          let k: int = 0
+                          do {
+                            sum++
+                            k++
+                          } while (k < 2)
+                          j++
+                        } while (j < 2)
+                        i++
+                      } while (i < 2)
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(8);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testWhileInDoWhile(JdkVersion jdkVersion) throws Exception {
+        var runner = getCompiler(jdkVersion).compile("""
+                namespace com {
+                  export class A {
+                    test(): int {
+                      let sum: int = 0
+                      let i: int = 0
+                      do {
+                        let j: int = 0
+                        while (j < 2) {
+                          sum++
+                          j++
+                        }
+                        i++
+                      } while (i < 3)
+                      return sum
+                    }
+                  }
+                }""");
+        assertThat((int) runner.createInstanceRunner("com.A").invoke("test")).isEqualTo(6);
+    }
+}

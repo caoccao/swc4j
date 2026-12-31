@@ -90,4 +90,4 @@ export default App;
 
 In this tutorial we've learned how to transpile from Jsx to JavaScript, and how to customized the Jsx factory.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/tutorials/Tutorial02TranspileJsx.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/tutorials/Tutorial02TranspileJsx.java).

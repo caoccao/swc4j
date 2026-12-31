@@ -187,4 +187,4 @@ greet = Bob (20)
 
 In this tutorial we've learned how to define TypeScript interfaces that compile to Java interfaces, implement them in classes, and extend interfaces from other interfaces. Interface properties automatically generate abstract getter and setter methods in the compiled Java interface.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/compiler/tutorials/TutorialCompiler12TypeScriptInterfaces.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/compiler/tutorials/TutorialCompiler12TypeScriptInterfaces.java).

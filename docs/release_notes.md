@@ -1,5 +1,17 @@
 # Release Notes
 
+## 3.0.0
+
+* Changed the group ID from `com.caoccao.javet` to `com.caoccao.swc4j`
+* Replaced deno_ast with `swc_ext`, swc4j's own crate on top of swc
+* Upgraded swc to the crates of swc_core v88.0.0, e.g. swc_ecma_parser v48.1.1 and swc_ecma_ast v31.0.1
+* Upgraded ES decorators to the current version of the proposal, as in TypeScript 5
+* Changed legacy decorators and their metadata to the behavior of TypeScript 5
+* Renamed Javet Sanitizer to swc4j Sanitizer, and the `JavetSanitizer*` classes to `Sanitizer*`
+* Fixed bugs in token values, spans, the syntax tree after HTML-style comments, error messages, plugins, the sanitizer, TypeScript CommonJS output, `varDeclImports`, the precompile JSX transform and the code generation of the bytecode compiler
+* Extended the bytecode compiler with accessors, module variables, typed objects, lists and maps, type arguments, type guards, function references, object literals for interfaces and the JavaScript semantics of text, errors, bit operators and regular expressions
+* See [Migrate from v2 to v3](migration/migrate_from_v2_to_v3.md) for the migration steps and all changes
+
 ## 2.4.0
 
 * Upgraded deno_ast to v0.54.0

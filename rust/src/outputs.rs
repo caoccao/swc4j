@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2024-2026. caoccao.com Sam Cao
+* Copyright (c) 2024-2027. caoccao.com Sam Cao
 * All rights reserved.
 
 * Licensed under the Apache License, Version 2.0 (the "License");
@@ -16,13 +16,12 @@
 */
 
 use anyhow::Result;
-use deno_ast::swc::ast::*;
-use deno_ast::swc::parser::token::TokenAndSpan;
-use deno_ast::{MultiThreadedComments, ParsedSource, TranspileResult};
 use jni::objects::{Global, JClass, JMethodID, JObject};
-use jni::strings::JNIString;
 use jni::signature::RuntimeMethodSignature;
+use jni::strings::JNIString;
 use jni::Env;
+use swc_ext::swc::ast::*;
+use swc_ext::{EmittedSourceText, ParsedComments, ParsedSource, TokenAndSpan};
 
 use std::sync::{Arc, OnceLock};
 
@@ -44,7 +43,7 @@ struct JavaSwc4jParseOutput {
 impl JavaSwc4jParseOutput {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/outputs/Swc4jParseOutput"))
+      .find_class(JNIString::from("com/caoccao/swc4j/outputs/Swc4jParseOutput"))
       .expect("Couldn't find class Swc4jParseOutput");
     let class = env
       .new_global_ref(class)
@@ -53,7 +52,7 @@ impl JavaSwc4jParseOutput {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstProgram;Lcom/caoccao/javet/swc4j/enums/Swc4jMediaType;Lcom/caoccao/javet/swc4j/enums/Swc4jParseMode;Ljava/lang/String;Ljava/util/List;Lcom/caoccao/javet/swc4j/comments/Swc4jComments;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstProgram;Lcom/caoccao/swc4j/enums/Swc4jMediaType;Lcom/caoccao/swc4j/enums/Swc4jParseMode;Ljava/lang/String;Ljava/util/List;Lcom/caoccao/swc4j/comments/Swc4jComments;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jParseOutput::new");
     JavaSwc4jParseOutput {
@@ -106,7 +105,7 @@ struct JavaSwc4jTransformOutput {
 impl JavaSwc4jTransformOutput {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/outputs/Swc4jTransformOutput"))
+      .find_class(JNIString::from("com/caoccao/swc4j/outputs/Swc4jTransformOutput"))
       .expect("Couldn't find class Swc4jTransformOutput");
     let class = env
       .new_global_ref(class)
@@ -115,7 +114,7 @@ impl JavaSwc4jTransformOutput {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/javet/swc4j/enums/Swc4jMediaType;Lcom/caoccao/javet/swc4j/enums/Swc4jParseMode;Ljava/lang/String;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Ljava/lang/String;Lcom/caoccao/swc4j/enums/Swc4jMediaType;Lcom/caoccao/swc4j/enums/Swc4jParseMode;Ljava/lang/String;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTransformOutput::new");
     JavaSwc4jTransformOutput {
@@ -166,7 +165,7 @@ struct JavaSwc4jTranspileOutput {
 impl JavaSwc4jTranspileOutput {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/outputs/Swc4jTranspileOutput"))
+      .find_class(JNIString::from("com/caoccao/swc4j/outputs/Swc4jTranspileOutput"))
       .expect("Couldn't find class Swc4jTranspileOutput");
     let class = env
       .new_global_ref(class)
@@ -175,7 +174,7 @@ impl JavaSwc4jTranspileOutput {
       .get_method_id(
         &class,
         JNIString::from("<init>"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstProgram;Ljava/lang/String;Lcom/caoccao/javet/swc4j/enums/Swc4jMediaType;Lcom/caoccao/javet/swc4j/enums/Swc4jParseMode;Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Lcom/caoccao/javet/swc4j/comments/Swc4jComments;)V").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstProgram;Ljava/lang/String;Lcom/caoccao/swc4j/enums/Swc4jMediaType;Lcom/caoccao/swc4j/enums/Swc4jParseMode;Ljava/lang/String;Ljava/lang/String;Ljava/util/List;Lcom/caoccao/swc4j/comments/Swc4jComments;)V").unwrap().method_signature(),
       )
       .expect("Couldn't find method Swc4jTranspileOutput::new");
     JavaSwc4jTranspileOutput {
@@ -244,7 +243,7 @@ pub fn init<'local>(env: &mut Env<'local>) {
 
 #[derive(Debug)]
 pub struct ParseOutput {
-  pub comments: Option<MultiThreadedComments>,
+  pub comments: Option<ParsedComments>,
   pub media_type: MediaType,
   pub parse_mode: ParseMode,
   pub program: Option<Arc<Program>>,
@@ -260,11 +259,7 @@ impl ParseOutput {
       None
     };
     let media_type = parsed_source.media_type();
-    let parse_mode = if parsed_source.compute_is_script() {
-      ParseMode::Script
-    } else {
-      ParseMode::Module
-    };
+    let parse_mode = ParseMode::from(parsed_source);
     let program = if parse_options.capture_ast {
       Some(parsed_source.program())
     } else {
@@ -272,7 +267,7 @@ impl ParseOutput {
     };
     let source_text = parsed_source.text().to_string();
     let tokens = if parse_options.capture_tokens {
-      Some(Arc::new(parsed_source.tokens().to_vec()))
+      Some(Arc::new(parsed_source.tokens().unwrap_or_default().to_vec()))
     } else {
       None
     };
@@ -354,11 +349,7 @@ pub struct TransformOutput {
 impl TransformOutput {
   pub fn new(parsed_source: &ParsedSource, code: String, source_map: Option<String>) -> Self {
     let media_type = parsed_source.media_type();
-    let parse_mode = if parsed_source.compute_is_script() {
-      ParseMode::Script
-    } else {
-      ParseMode::Module
-    };
+    let parse_mode = ParseMode::from(parsed_source);
     TransformOutput {
       code,
       media_type,
@@ -401,30 +392,25 @@ impl TranspileOutput {
   pub fn new(
     transpile_options: &TranspileOptions,
     parsed_source: &ParsedSource,
-    transpile_result: &TranspileResult,
+    emitted_source: EmittedSourceText,
   ) -> Self {
     let comments = if transpile_options.capture_comments {
       Some(parsed_source.comments().clone())
     } else {
       None
     };
-    let emitted_source = transpile_result.clone().into_source();
-    let code = emitted_source.text.clone();
+    let code = emitted_source.text;
     let media_type = parsed_source.media_type();
-    let parse_mode = if parsed_source.compute_is_script() {
-      ParseMode::Script
-    } else {
-      ParseMode::Module
-    };
+    let parse_mode = ParseMode::from(parsed_source);
     let program = if transpile_options.capture_ast {
       Some(parsed_source.program())
     } else {
       None
     };
-    let source_map = emitted_source.source_map.clone();
+    let source_map = emitted_source.source_map;
     let source_text = parsed_source.text().to_string();
     let tokens = if transpile_options.capture_tokens {
-      Some(Arc::new(parsed_source.tokens().to_vec()))
+      Some(Arc::new(parsed_source.tokens().unwrap_or_default().to_vec()))
     } else {
       None
     };

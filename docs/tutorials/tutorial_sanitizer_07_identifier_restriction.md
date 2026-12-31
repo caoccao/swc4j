@@ -4,14 +4,14 @@ There are a set of [identifiers](../features/identifier_restriction.md) that can
 
 ## Sample Identifier - eval
 
-By default, identifier `eval` is disallowed so that the script cannot reference `eval`. If you check a script with identifier `eval` in `JavetSanitizerModuleChecker` with the default option, you will get an error. You may create your own option with identifier `eval` allowed and the same script will pass the check.
+By default, identifier `eval` is disallowed so that the script cannot reference `eval`. If you check a script with identifier `eval` in `SanitizerModuleChecker` with the default option, you will get an error. You may create your own option with identifier `eval` allowed and the same script will pass the check.
 
 ```java
 String codeString = "function main() { eval('1'); }";
 // Check the script with the default option.
 try {
-    new JavetSanitizerModuleChecker().check(codeString);
-} catch (JavetSanitizerException e) {
+    new SanitizerModuleChecker().check(codeString);
+} catch (SanitizerException e) {
     System.out.println("/******************************************************/");
     System.out.println(codeString + " // Invalid");
     System.out.println("/******************************************************/");
@@ -19,11 +19,11 @@ try {
 }
 
 // Create a new option with identifier eval allowed.
-JavetSanitizerOptions options = JavetSanitizerOptions.Default.toClone();
+SanitizerOptions options = SanitizerOptions.Default.toClone();
 options.getDisallowedIdentifierSet().remove("eval");
 options.seal();
 // Check the script with the new option.
-new JavetSanitizerModuleChecker(options).check(codeString);
+new SanitizerModuleChecker(options).check(codeString);
 System.out.println("/******************************************************/");
 System.out.println(codeString + " // Valid");
 System.out.println("/******************************************************/");
@@ -46,4 +46,4 @@ function main() { eval('1'); } // Valid
 /******************************************************/
 ```
 
-The complete code is at [here](../../src/test/java/com/caoccao/javet/sanitizer/tutorials/TutorialSanitizer07IdentifierRestriction.java).
+The complete code is at [here](../../src/test/java/com/caoccao/swc4j/sanitizer/tutorials/TutorialSanitizer07IdentifierRestriction.java).

@@ -1,0 +1,5 @@
+# A panic is a bug. Fix the code that panics instead of catching the panic.
+# Catching panics is only fine in tests, for example for troubleshooting.
+disallowed-methods = [
+  { path = "std::panic::catch_unwind", reason = "do not catch panics in swc4j, fix the code that panics instead" },
+]

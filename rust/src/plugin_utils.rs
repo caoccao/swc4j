@@ -1,5 +1,5 @@
 /*
-* Copyright (c) 2024-2026. caoccao.com Sam Cao
+* Copyright (c) 2024-2027. caoccao.com Sam Cao
 * All rights reserved.
 
 * Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,14 +18,14 @@
 use std::sync::OnceLock;
 
 use anyhow::Result;
-use deno_ast::swc::ast::{Module, Program, Script};
 use jni::objects::{Global, JClass, JMethodID, JObject};
 use jni::signature::RuntimeMethodSignature;
 use jni::strings::JNIString;
 use jni::{AttachGuard, Env};
+use swc_ext::swc::ast::{Module, Program, Script};
 
 use crate::jni_utils::*;
-use crate::span_utils::{ByteToIndexMap, RegisterWithMap, ToJavaWithMap};
+use crate::span_utils::{with_source_positions, ByteToIndexMap, RegisterWithMap, ToJavaWithMap};
 
 #[derive(Debug)]
 pub struct PluginHost {
@@ -65,7 +65,7 @@ impl PluginHost {
     match java_class.process(env, &self.host, &java_module) {
       Ok(result) => {
         if result {
-          let module = Module::from_java(env, &java_module);
+          let module = with_source_positions(s, || Module::from_java(env, &java_module));
           delete_local_ref!(env, java_module);
           Ok(*module?)
         } else {
@@ -92,7 +92,7 @@ impl PluginHost {
     match java_class.process(env, &self.host, &java_program) {
       Ok(result) => {
         if result {
-          let program = Program::from_java(env, &java_program);
+          let program = with_source_positions(s, || Program::from_java(env, &java_program));
           delete_local_ref!(env, java_program);
           Ok(*program?)
         } else {
@@ -119,7 +119,7 @@ impl PluginHost {
     match java_class.process(env, &self.host, &java_script) {
       Ok(result) => {
         if result {
-          let script = Script::from_java(env, &java_script);
+          let script = with_source_positions(s, || Script::from_java(env, &java_script));
           delete_local_ref!(env, java_script);
           Ok(*script?)
         } else {
@@ -146,7 +146,7 @@ struct JavaISwc4jPluginHost {
 impl JavaISwc4jPluginHost {
   pub fn new<'local>(env: &mut Env<'local>) -> Self {
     let class = env
-      .find_class(JNIString::from("com/caoccao/javet/swc4j/plugins/ISwc4jPluginHost"))
+      .find_class(JNIString::from("com/caoccao/swc4j/plugins/ISwc4jPluginHost"))
       .expect("Couldn't find class ISwc4jPluginHost");
     let class = env
       .new_global_ref(class)
@@ -155,7 +155,7 @@ impl JavaISwc4jPluginHost {
       .get_method_id(
         &class,
         JNIString::from("process"),
-        RuntimeMethodSignature::from_str("(Lcom/caoccao/javet/swc4j/ast/interfaces/ISwc4jAstProgram;)Z").unwrap().method_signature(),
+        RuntimeMethodSignature::from_str("(Lcom/caoccao/swc4j/ast/interfaces/ISwc4jAstProgram;)Z").unwrap().method_signature(),
       )
       .expect("Couldn't find method ISwc4jPluginHost.process");
     JavaISwc4jPluginHost {

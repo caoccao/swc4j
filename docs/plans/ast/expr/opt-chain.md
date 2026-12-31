@@ -8,11 +8,11 @@ This document outlines the implementation plan for supporting optional chaining 
 
 **Syntax:** `obj?.prop`, `obj?.method()`, `fn?.()`
 
-**Implementation File:** `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/OptionalChainExpressionProcessor.java` ✅ CREATED
+**Implementation File:** `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/OptionalChainExpressionProcessor.java` ✅ CREATED
 
-**Test File:** `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/optchain/TestCompileAstOptionalChain.java` ✅ CREATED
+**Test File:** `src/test/java/com/caoccao/swc4j/compiler/ast/expr/optchain/TestCompileAstOptionalChain.java` ✅ CREATED
 
-**AST Definition:** [Swc4jAstOptChainExpr.java](../../../../src/main/java/com/caoccao/javet/swc4j/ast/expr/Swc4jAstOptChainExpr.java)
+**AST Definition:** [Swc4jAstOptChainExpr.java](../../../../src/main/java/com/caoccao/swc4j/ast/expr/Swc4jAstOptChainExpr.java)
 
 ---
 

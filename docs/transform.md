@@ -8,7 +8,7 @@
 * Generate the source map
 * Inline source code in the source map
 * Keep the comments
-* Use only ascii characters
+* Escape non-ASCII characters where the syntax permits
 * Specify the target ES version
 * Update the AST via plugins on-the-fly
 
@@ -23,7 +23,11 @@ The following options are shared with [Parse](parse.md).
 
 ### ASCII Only
 
-Forces the code generator to use only ascii characters. This is useful for environments that do not support unicode.
+With `asciiOnly=true`, the generator escapes non-ASCII characters in ordinary strings and uses numeric character references in JSX text and quoted attribute values. A JSX attribute with a non-ASCII name becomes a spread with a quoted property key when this preserves evaluation order.
+
+JSX tag names cannot contain JavaScript escapes. A non-ASCII tag name such as `<A.é/>` or `<svg:é/>` produces a located error. The same applies to a non-ASCII attribute before `key` if introducing a spread would change how the automatic JSX runtime evaluates the props, children and key. For example, `<div é="hi" key={read()}/>` needs `asciiOnly=false`. An existing spread before the key already selects the spread-aware runtime call.
+
+Tagged templates preserve their raw spelling because the tag can read `strings.raw`. For example, `` tag`é` `` keeps the literal character. Retained comments also keep their original text. If your destination requires ASCII bytes, check the final output before writing it.
 
 ### Emit Assert for Import Attributes
 
@@ -35,7 +39,7 @@ It determines whether the sources to be inlined in the source map. Defaults to `
 
 ### Keep Comments
 
-It determines whether to keep comments in the output. Defaults to `false`.
+Keeps comments in the output. Existing source map directives are removed in every source map mode. Defaults to `false`.
 
 ### Minify
 
@@ -43,7 +47,7 @@ It determines whether to minify the code. Defaults to `true`.
 
 ### Omit Last Semi
 
-It determines whether the code generator to emit the latest semicolon. Defaults to `false`.
+Omits optional trailing semicolons, including at the end of blocks. An empty loop or conditional body such as `while (ready);` keeps its required semicolon. Defaults to `false`.
 
 ### Source Map
 

@@ -4,7 +4,7 @@ In this tutorial, we are going to learn the following.
 
 * Create a bytecode compiler with options targeting JDK 17.
 * Compile a TypeScript function to JVM bytecode.
-* Run the compiled bytecode on the JVM without V8 or Javet.
+* Run the compiled bytecode on the JVM without a JavaScript engine.
 * Compile and run a class that returns a string.
 
 ## Preparation
@@ -91,4 +91,4 @@ Hello, JVM!
 
 In this tutorial we've learned how to create a bytecode compiler, compile TypeScript classes to JVM bytecode, and run the compiled code directly on the JVM. No V8 engine or JavaScript runtime was needed — the TypeScript code was compiled to standard Java 17 bytecode and executed via reflection.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/compiler/tutorials/TutorialCompiler01HelloBytecode.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/compiler/tutorials/TutorialCompiler01HelloBytecode.java).

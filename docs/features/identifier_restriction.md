@@ -1,9 +1,9 @@
 # Feature - Identifier Restriction
 
-JavaScript allows the identifiers to be named as built-in objects. Sometimes that creates some confusions. JavetSanitizer can disallow a set of identifiers to avoid such confusions. The following example shows how to customize the disallowed identifiers.
+JavaScript allows the identifiers to be named as built-in objects. Sometimes that creates some confusions. swc4j Sanitizer can disallow a set of identifiers to avoid such confusions. The following example shows how to customize the disallowed identifiers.
 
 ```java
-JavetSanitizerOptions options = JavetSanitizerOptions.Default.toClone();
+SanitizerOptions options = SanitizerOptions.Default.toClone();
 options.getDisallowedIdentifierSet().add("prototype");
 options.getDisallowedIdentifierSet().remove("Promise");
 options.seal();

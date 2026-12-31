@@ -124,4 +124,4 @@ function add(a, b) {
 
 In this tutorial we've learned how to transpile from TypeScript to JavaScript, execute the code in Javet, and get a separated source map.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/tutorials/Tutorial01RunTypeScript.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/tutorials/Tutorial01RunTypeScript.java).

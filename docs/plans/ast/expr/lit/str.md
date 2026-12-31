@@ -7,15 +7,15 @@ This document outlines the implementation plan for supporting JavaScript/TypeScr
 **Current Status:** 🟢 **PHASE 1, 2 & 3 COMPLETE** - String literals and 26 String methods fully implemented
 
 **Implementation Files:**
-- ✅ [StringLiteralProcessor.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/lit/StringLiteralProcessor.java) - String literal bytecode generation
-- ✅ [MemberExpressionProcessor.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/MemberExpressionProcessor.java) - String.length property access
-- ✅ [CallExpressionProcessor.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/CallExpressionProcessor.java) - String method calls (18 methods)
-- ✅ [StringApiUtils.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/utils/StringApiUtils.java) - Helper utilities for JS-compatible String operations
-- ✅ [TypeResolver.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/TypeResolver.java) - Type inference for String methods
+- ✅ [StringLiteralProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/lit/StringLiteralProcessor.java) - String literal bytecode generation
+- ✅ [MemberExpressionProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/MemberExpressionProcessor.java) - String.length property access
+- ✅ [CallExpressionProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/CallExpressionProcessor.java) - String method calls (18 methods)
+- ✅ [StringApiUtils.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/utils/StringApiUtils.java) - Helper utilities for JS-compatible String operations
+- ✅ [TypeResolver.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/TypeResolver.java) - Type inference for String methods
 
 **Test Files:** ✅ 145 passing tests across 12 test files (82 literal tests + 63 method tests)
 
-**AST Definition:** [Swc4jAstStr.java](../../../../../src/main/java/com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstStr.java)
+**AST Definition:** [Swc4jAstStr.java](../../../../../src/main/java/com/caoccao/swc4j/ast/expr/lit/Swc4jAstStr.java)
 
 **Last Updated:** 2026-01-22 - Implemented 26 String methods with full test coverage (added regex methods: match, matchAll, search, test)
 
@@ -60,46 +60,46 @@ The current implementation is production-ready for string literals and the most 
 ### Files Modified/Created
 
 **Phase 1 - String Literals:**
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/lit/StringLiteralProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/lit/StringLiteralProcessor.java`
   - Fixed large char value handling (> 32767) to use `ldc` instead of `iconst`
   - Supports three conversion modes based on ReturnTypeInfo
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/MemberExpressionProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/MemberExpressionProcessor.java`
   - Added String.length property access support
 
 **Phase 2 - String Method Calls:**
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/CallExpressionProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/CallExpressionProcessor.java`
   - Added String method handling block with 18 method implementations
   - Switch-based dispatch for method routing
   - Proper argument handling and type conversions
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/utils/StringApiUtils.java` (NEW)
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/utils/StringApiUtils.java` (NEW)
   - 11 utility methods for JavaScript-compatible String operations
   - Handles edge cases where JS and Java semantics differ
   - Methods: charAt, charCodeAt, substring, slice, split, replace, padStart, padEnd
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/TypeResolver.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/TypeResolver.java`
   - Added return type inference for all String methods
   - Supports String, int, boolean, and ArrayList return types
 
 **Test Files - Phase 1 (String Literals):**
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrBasic.java` (10 tests)
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrChar.java` (10 tests)
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrCharacter.java` (8 tests)
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrEdgeCases.java` (12 tests)
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrEscapes.java` (15 tests)
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrUnicode.java` (12 tests)
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrLength.java` (15 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrBasic.java` (10 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrChar.java` (10 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrCharacter.java` (8 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrEdgeCases.java` (12 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrEscapes.java` (15 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrUnicode.java` (12 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrLength.java` (15 tests)
 
 **Test Files - Phase 2 (String Methods):**
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrSearch.java` (25 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrSearch.java` (25 tests)
   - charAt, charCodeAt, codePointAt, indexOf, lastIndexOf, includes, startsWith, endsWith
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrExtract.java` (23 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrExtract.java` (23 tests)
   - substring, slice, substr, split (uses `List.of()` assertions)
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrModify.java` (21 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrModify.java` (21 tests)
   - concat, repeat, replace, replaceAll, trim, trimStart, trimEnd, padStart, padEnd
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrRegex.java` (26 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrRegex.java` (26 tests)
   - match, matchAll, search, test (uses `List.of()` assertions for match results)
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrCase.java` (6 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrCase.java` (6 tests)
   - toLowerCase, toUpperCase
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrChaining.java` (6 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/str/TestCompileAstStrChaining.java` (6 tests)
   - Method chaining tests
 
 **Test Organization Note:**

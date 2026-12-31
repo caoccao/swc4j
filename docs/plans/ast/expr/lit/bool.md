@@ -6,11 +6,11 @@ This document outlines the implementation plan for supporting JavaScript/TypeScr
 
 **Current Status:** 🟢 **FULLY IMPLEMENTED** (Comprehensive test coverage complete)
 
-**Implementation File:** ✅ [BoolLiteralProcessor.java](../../../../../src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/lit/BoolLiteralProcessor.java)
+**Implementation File:** ✅ [BoolLiteralProcessor.java](../../../../../src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/lit/BoolLiteralProcessor.java)
 
 **Test Files:** ✅ 38 passing tests across 4 test files (see Test Organization section)
 
-**AST Definition:** [Swc4jAstBool.java](../../../../../src/main/java/com/caoccao/javet/swc4j/ast/expr/lit/Swc4jAstBool.java)
+**AST Definition:** [Swc4jAstBool.java](../../../../../src/main/java/com/caoccao/swc4j/ast/expr/lit/Swc4jAstBool.java)
 
 **Last Updated:** 2026-01-21 - Completed comprehensive test suite for boolean literals
 
@@ -29,13 +29,13 @@ The implementation is production-ready for all boolean literal use cases. Featur
 ### Files Created
 
 **Test Files Created:**
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/bool/TestCompileAstBoolBasic.java` (10 tests)
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/bool/TestCompileAstBoolBoxed.java` (10 tests)
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/bool/TestCompileAstBoolAssignment.java` (8 tests)
-- `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/bool/TestCompileAstBoolEdgeCases.java` (10 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/bool/TestCompileAstBoolBasic.java` (10 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/bool/TestCompileAstBoolBoxed.java` (10 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/bool/TestCompileAstBoolAssignment.java` (8 tests)
+- `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/bool/TestCompileAstBoolEdgeCases.java` (10 tests)
 
 **Implementation:**
-- `src/main/java/com/caoccao/javet/swc4j/compiler/jdk17/ast/expr/lit/BoolLiteralProcessor.java`
+- `src/main/java/com/caoccao/swc4j/compiler/jdk17/ast/expr/lit/BoolLiteralProcessor.java`
   - Already implemented with primitive and boxed support
   - Uses `iconst_0`/`iconst_1` for values
   - Uses `Boolean.valueOf(Z)` for boxing
@@ -67,8 +67,8 @@ The implementation is production-ready for all boolean literal use cases. Featur
 The original test file `TestCompileAstBool.java` (5 tests) has been split into organized test files in the `bool/` subdirectory:
 - Original tests have been incorporated and expanded in the new test files
 - The new test structure provides better organization and comprehensive coverage
-- Original file location: `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/TestCompileAstBool.java`
-- New file location: `src/test/java/com/caoccao/javet/swc4j/compiler/ast/expr/lit/bool/TestCompileAstBool*.java`
+- Original file location: `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/TestCompileAstBool.java`
+- New file location: `src/test/java/com/caoccao/swc4j/compiler/ast/expr/lit/bool/TestCompileAstBool*.java`
 - **Note:** Test methods have been alphabetically sorted by linter
 
 ---

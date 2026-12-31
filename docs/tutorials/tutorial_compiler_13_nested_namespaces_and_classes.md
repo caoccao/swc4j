@@ -146,4 +146,4 @@ Main.run() = 7
 
 In this tutorial we've learned how to nest namespaces to create multi-level Java packages, use companion namespaces to group classes like static nested classes, and instantiate classes across namespaces using qualified names. Note that TypeScript does not support Java-style inner classes that capture an outer instance — namespace nesting is purely a name-scoping mechanism.
 
-The source code of this tutorial is at [here](../../src/test/java/com/caoccao/javet/swc4j/compiler/tutorials/TutorialCompiler13NestedNamespacesAndClasses.java).
+The source code of this tutorial is at [here](../../src/test/java/com/caoccao/swc4j/compiler/tutorials/TutorialCompiler13NestedNamespacesAndClasses.java).

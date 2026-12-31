@@ -39,10 +39,10 @@ swc4j (SWC for Java) is an ultra-fast JavaScript and TypeScript compilation and 
 
 ```bash
 # Run a specific test class
-./gradlew test --tests "com.caoccao.javet.swc4j.TestSwc4j"
+./gradlew test --tests "com.caoccao.swc4j.TestSwc4j"
 
 # Run a specific test method
-./gradlew test --tests "com.caoccao.javet.swc4j.TestSwc4j.testGetVersion"
+./gradlew test --tests "com.caoccao.swc4j.TestSwc4j.testGetVersion"
 ```
 
 ## Rust Native Library
@@ -56,7 +56,7 @@ cargo build --release          # Release build
 cargo test                     # Run Rust tests
 ```
 
-The Rust library uses `deno_ast` v0.54.0 for the core SWC functionality and exposes JNI bindings to Java.
+The Rust library exposes JNI bindings to Java. It calls swc through `swc_ext`, a crate of its own in `rust/src/swc_ext` that is a member of the Cargo workspace in `rust/`, so `cargo build` and `cargo test` cover both. `swc_ext` parses with optional token capture and scope analysis, transpiles, generates code, and formats error messages. It pins the swc crates that swc4j uses to one consistent set, which must be upgraded together. Its version follows the swc4j version.
 
 ## Architecture
 
@@ -66,7 +66,7 @@ swc4j follows a **JNI bridge architecture** with three main layers:
 
 1. **Java API Layer** (`src/main/java/`): Public API exposed to users
 2. **JNI Bridge Layer** (`Swc4jNative.java` + `rust/src/lib.rs`): Connects Java to Rust
-3. **Rust Core Layer** (`rust/src/`): Implements SWC functionality using `deno_ast`
+3. **Rust Core Layer** (`rust/src/`): Implements SWC functionality using `swc_ext` (`rust/src/swc_ext`) on top of the swc crates
 
 ### Key Components
 
@@ -79,9 +79,9 @@ swc4j follows a **JNI bridge architecture** with three main layers:
 
 #### 2. JNI Bridge (Rust)
 - `rust/src/lib.rs`: JNI entry points that delegate to core implementations
-  - `Java_com_caoccao_javet_swc4j_Swc4jNative_coreParse`
-  - `Java_com_caoccao_javet_swc4j_Swc4jNative_coreTransform`
-  - `Java_com_caoccao_javet_swc4j_Swc4jNative_coreTranspile`
+  - `Java_com_caoccao_swc4j_Swc4jNative_coreParse`
+  - `Java_com_caoccao_swc4j_Swc4jNative_coreTransform`
+  - `Java_com_caoccao_swc4j_Swc4jNative_coreTranspile`
 - `rust/src/jni_utils.rs`: JNI conversion utilities
 - `rust/src/core.rs`: Core SWC operations implementation
 
@@ -97,18 +97,18 @@ The AST (Abstract Syntax Tree) implementation follows SWC's structure:
 - Each AST node extends from base interfaces and can be visited/modified
 
 #### 4. Sanitizer System
-The sanitizer (`com.caoccao.javet.sanitizer`) provides security features:
+The sanitizer (`com.caoccao.swc4j.sanitizer`) provides security features:
 - `checkers/`: Different checker implementations for code validation
-  - `JavetSanitizerStatementListChecker` - Validates statement lists
-  - `JavetSanitizerModuleChecker` - Validates modules
+  - `SanitizerStatementListChecker` - Validates statement lists
+  - `SanitizerModuleChecker` - Validates modules
 - `matchers/`: Pattern matchers for restrictions
-  - `JavetSanitizerBuiltInObjectMatcher` - Protects built-in objects
-  - `JavetSanitizerIdentifierMatcher` - Restricts identifiers
+  - `SanitizerBuiltInObjectMatcher` - Protects built-in objects
+  - `SanitizerIdentifierMatcher` - Restricts identifiers
 - `visitors/`: AST visitors for applying security rules
 - `codegen/`: Code generation utilities (e.g., freezing identifiers)
 
 #### 5. Jni2Rust Code Generation
-- `src/test/java/com/caoccao/javet/swc4j/jni2rust/`: Code generation utilities
+- `src/test/java/com/caoccao/swc4j/jni2rust/`: Code generation utilities
 - **Purpose**: Automatically generates Rust JNI glue code from annotated Java classes
 - **How it works**:
   - Java classes/methods are annotated with `@Jni2RustClass` and `@Jni2RustMethod`
@@ -127,7 +127,7 @@ Swc4jNative.coreParse/coreTransform/coreTranspile (JNI)
    ↓
 lib.rs → core.rs (Rust)
    ↓
-deno_ast (SWC library)
+swc_ext (rust/src/swc_ext) → swc crates
    ↓
 Return Output (Swc4jParseOutput/TransformOutput/TranspileOutput)
 ```
@@ -155,23 +155,32 @@ Options are converted from Java to Rust via JNI and passed to the SWC library.
 
 swc4j supports AST visitor plugins:
 - Java-side: Implement `ISwc4jAstVisitor` interface
-- Test implementations in `src/test/java/com/caoccao/javet/swc4j/plugins/`
+- Test implementations in `src/test/java/com/caoccao/swc4j/plugins/`
 - Plugins can transform AST nodes during parse/transform operations
 
 ## Testing
 
 Tests are organized by feature:
-- `src/test/java/com/caoccao/javet/swc4j/`: Core API tests
-- `src/test/java/com/caoccao/javet/swc4j/ast/`: AST tests
-- `src/test/java/com/caoccao/javet/sanitizer/`: Sanitizer tests
-- `src/test/java/com/caoccao/javet/swc4j/tutorials/`: Tutorial examples
+- `src/test/java/com/caoccao/swc4j/`: Core API tests
+- `src/test/java/com/caoccao/swc4j/ast/`: AST tests
+- `src/test/java/com/caoccao/swc4j/sanitizer/`: Sanitizer tests
+- `src/test/java/com/caoccao/swc4j/tutorials/`: Tutorial examples
 - Performance tests are tagged with `@Tag("performance")` and excluded from default test run
+
+### Memory Limit
+
+Testing must never use more than 4 GB of memory. This is a hard limit without exceptions.
+
+- It covers everything that runs for a test at the same time, counted together: Gradle and its daemon, the test JVMs, Cargo, rustc, the test binaries, and any script or tool that checks the output.
+- Enforce it instead of estimating it. Watch the memory of the whole process tree, and stop all of it before it reaches the limit.
+- Do not run test suites, fuzzers or corpus comparisons in parallel if they could exceed the limit together. Lower the number of threads, workers and jobs, and the heap sizes, first.
+- Test code whose cost can grow exponentially, such as deeply nested input, only at small sizes.
 
 ## Version Management
 
 Version is defined in `build.gradle.kts` under `Config.Versions.SWC4J`. To change version:
 1. Update `Config.Versions.SWC4J` in `build.gradle.kts`
-2. Update `version` in `rust/Cargo.toml`
+2. Update `version` in `rust/Cargo.toml` and `rust/src/swc_ext/Cargo.toml`
 3. Use TypeScript script: `deno run -A scripts/deno/change_swc4j_version.ts <new-version>`
 
 ## Code Style
@@ -180,4 +189,6 @@ Version is defined in `build.gradle.kts` under `Config.Versions.SWC4J`. To chang
 - Rust edition: 2024
 - Java classes use comprehensive Javadoc
 - Rust code uses standard rustfmt formatting
+- Rust code must not catch panics. A panic is a bug to fix in the code that panics. `rust/clippy.toml` disallows `std::panic::catch_unwind`, and both crates deny it, so `cargo clippy` fails on it. Only tests may catch panics, for example for troubleshooting.
+- `lib.rs` and `mod.rs` contain no implementation. They only declare modules and re-export items, and the code lives in files of its own, such as `rust/src/swc_ext/src/transpile/transpiler.rs`. swc4j's `rust/src/lib.rs`, which holds the JNI entry points, is an exception for now.
 - No `import static`
