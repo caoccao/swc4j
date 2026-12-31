@@ -179,6 +179,58 @@ public final class HeritageUtils {
         }
     }
 
+    /** Check known structural bounds after inference and defaults, before the descriptors erase them. */
+    public static void checkBounds(ByteCodeCompiler compiler, List<?> parameters,
+                                   Map<Object, GenericTypeInfo.ElementType> arguments)
+            throws Swc4jByteCodeCompilerException {
+        if (parameters.stream().noneMatch(p -> p instanceof Swc4jAstTsTypeParam param
+                && param.getConstraint().isPresent() && arguments.containsKey(param))) {
+            return;
+        }
+        var context = compiler.getMemory().getCompilationContext();
+        TypeParameterScope scope = new TypeParameterScope();
+        // Bind the receiver first, so that a method parameter with the same name shadows it.
+        arguments.forEach((key, type) -> {
+            if (key instanceof Swc4jAstTsTypeParam param && !parameters.contains(key)) {
+                scope.addTypeParameter(param.getName().getSym(), null);
+                scope.setTypeArgument(param.getName().getSym(), type);
+            }
+        });
+        for (Object parameter : parameters) {
+            if (parameter instanceof Swc4jAstTsTypeParam param) {
+                scope.addTypeParameter(param.getName().getSym(), null);
+                scope.setTypeArgument(param.getName().getSym(), arguments.get(param));
+            }
+        }
+        context.pushTypeParameterScope(scope);
+        try {
+            for (Object parameter : parameters) {
+                if (!(parameter instanceof Swc4jAstTsTypeParam param) || param.getConstraint().isEmpty()) {
+                    continue;
+                }
+                var value = arguments.get(param);
+                if (value == null || ArithmeticUtils.isUnknown(compiler, value)) {
+                    continue;
+                }
+                var constraint = param.getConstraint().get();
+                var bound = compiler.getTypeResolver().toElementType(constraint);
+                if ((bound.isKind(GenericTypeInfo.Kind.OBJECT) || bound.isKind(GenericTypeInfo.Kind.ARRAY)
+                        || bound.isKind(GenericTypeInfo.Kind.TUPLE) || bound.isKind(GenericTypeInfo.Kind.RECORD))
+                        && (!LiteralTypeUtils.isFittingType(compiler, value, bound)
+                        || compiler.getInterfaceAdapterResolver().narrowsNumber(value, bound))) {
+                    throw getException(compiler, param, "Type argument does not satisfy the constraint of " + param.getName().getSym());
+                }
+                if (bound.genericTypeInfo() != null && bound.genericTypeInfo().getLiterals() != null
+                        && value.genericTypeInfo() != null && value.genericTypeInfo().getLiterals() != null
+                        && !bound.genericTypeInfo().getLiterals().containsAll(value.genericTypeInfo().getLiterals())) {
+                    throw getException(compiler, param, "Invalid literal argument for " + param.getName().getSym());
+                }
+            }
+        } finally {
+            context.popTypeParameterScope();
+        }
+    }
+
     /** Expand defaults in declaration order. An absent argument list retains raw or inferred types. */
     public static List<GenericTypeInfo.ElementType> complete(
             ByteCodeCompiler compiler, ISwc4jAst ast, List<?> parameters, List<GenericTypeInfo.ElementType> supplied)

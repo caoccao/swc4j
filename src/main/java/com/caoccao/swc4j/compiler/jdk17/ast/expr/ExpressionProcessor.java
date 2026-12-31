@@ -289,14 +289,55 @@ public final class ExpressionProcessor extends BaseAstProcessor<ISwc4jAstExpr> {
                             "The members of " + TypeConversionUtils.descriptorToTypeName(type)
                                     + " do not fit the required object type");
                 }
+            } else if (required.isKind(GenericTypeInfo.Kind.CLASS) || required.isKind(GenericTypeInfo.Kind.RECORD)
+                    || required.isKind(GenericTypeInfo.Kind.ARRAY)) {
+                var value = compiler.getTypeResolver().inferElementType(expr);
+                boolean mismatch = (required.isKind(GenericTypeInfo.Kind.CLASS) && !required.genericTypeInfo().getElementTypes().isEmpty()
+                        && TypeConversionUtils.isObjectDescriptor(type)
+                        || value.isKind(GenericTypeInfo.Kind.ARRAY) && required.isKind(GenericTypeInfo.Kind.ARRAY)
+                        || value.isKind(GenericTypeInfo.Kind.RECORD) && required.isKind(GenericTypeInfo.Kind.RECORD))
+                        && !LiteralTypeUtils.isFittingType(compiler, value, required);
+                if (required.isKind(GenericTypeInfo.Kind.ARRAY) && value.genericTypeInfo() == null
+                        && expr instanceof Swc4jAstIdent id && compiler.getMemory().getCompilationContext()
+                        .getVariableDetails(id.getSym()).constantExpr() instanceof Swc4jAstArrayLit literal) {
+                    mismatch = !LiteralTypeUtils.isFitting(compiler, literal, required);
+                }
+                if (mismatch) {
+                    throw new Swc4jByteCodeCompilerException(getSourceCode(), expr,
+                            "The type arguments do not fit the required type " + TypeConversionUtils.descriptorToTypeName(targetType));
+                }
             } else if (required.isKind(GenericTypeInfo.Kind.INTERSECTION)) {
+                var value = compiler.getTypeResolver().inferElementType(expr);
                 for (var part : required.genericTypeInfo().getElementTypes()) {
+                    if (part.isKind(GenericTypeInfo.Kind.RECORD)) {
+                        continue;
+                    }
+                    if (value.isKind(GenericTypeInfo.Kind.OBJECT)
+                            && compiler.getObjectLiteralProcessor().isInstanceType(part.type())) {
+                        String missing = compiler.getInterfaceAdapterResolver().findMissingMember(value.genericTypeInfo(), part.type());
+                        if (missing != null) {
+                            throw new Swc4jByteCodeCompilerException(getSourceCode(), expr, "Missing or incompatible member " + missing);
+                        }
+                    }
+                    if (TypeConversionUtils.isObjectDescriptor(part.type())
+                            && !ClassHierarchyUtils.isInterface(compiler, TypeConversionUtils.descriptorToInternalName(part.type()))
+                            && !ClassHierarchyUtils.isAssignable(compiler, type, part.type())
+                            && !isIntersection(expr, part.type()) && !ArithmeticUtils.isUnknown(compiler, value)) {
+                        throw new Swc4jByteCodeCompilerException(getSourceCode(), expr, "The value must extend "
+                                + TypeConversionUtils.descriptorToTypeName(part.type()));
+                    }
                     if (compiler.getObjectLiteralProcessor().isInstanceType(part.type())
                             && !ClassHierarchyUtils.isAssignable(compiler, type, part.type())) {
                         ValueConversionUtils.checkMembers(compiler, expr, type, part.type());
                     }
                 }
             }
+        }
+        if (hasTarget && ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP.equals(targetType) && isIntersection(expr, targetType)) {
+            code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                    "com/caoccao/swc4j/compiler/jdk17/ast/utils/ObjectApiUtils", "asRecord",
+                    "(Ljava/lang/Object;)Ljava/util/LinkedHashMap;"));
+            return targetType;
         }
         if (hasTarget && compiler.getObjectLiteralProcessor().isInstanceType(targetType)) {
             if (isIntersection(expr, targetType)) {

@@ -254,7 +254,44 @@ public final class GenericTypeInfo {
                 traits.isNullable, true, traits.requiredParameterCount, traits.restIndex, traits.numberNames, traits.undefinedOnly));
     }
 
+    /** Are the members declared in a type literal, rather than inferred from an expression? */
+    public boolean hasDeclaredMembers() {
+        return key instanceof ObjectKey;
+    }
+
+    /** Identifies an alias across expansion with different arguments. */
+    public Object getTraversalKey() {
+        return key instanceof ObjectKey object ? object.declaration() : this;
+    }
+
     record ObjectKey(Object declaration, Map<String, ElementType> arguments) {
+    }
+
+    /**
+     * Find a repeated pair of object declarations on this path. An expanding alias such as
+     * Node&lt;T[]&gt; never repeats the complete instantiated type.
+     */
+    public static boolean repeatsObjects(ElementType left, ElementType right, Set<List<ElementType>> path) {
+        if (left.genericTypeInfo() == null || !(left.genericTypeInfo().key instanceof ObjectKey a)
+                || right.genericTypeInfo() == null || !(right.genericTypeInfo().key instanceof ObjectKey b)) {
+            return false;
+        }
+        for (var pair : path) {
+            var first = pair.get(0).genericTypeInfo();
+            var second = pair.get(1).genericTypeInfo();
+            if (first != null && first.key instanceof ObjectKey x && a.declaration() == x.declaration()
+                    && second != null && second.key instanceof ObjectKey y && b.declaration() == y.declaration()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Compare substitutions when two recursive shapes return to the same declarations. */
+    public static boolean sameArguments(ElementType left, ElementType right) {
+        var a = (ObjectKey) left.genericTypeInfo().key;
+        var b = (ObjectKey) right.genericTypeInfo().key;
+        return new ArrayList<>(a.arguments().values()).equals(new ArrayList<>(b.arguments().values()));
     }
 
     private void collectVariables(Set<Object> variables, Set<GenericTypeInfo> visitedTypes, Set<Object> activeObjects) {
@@ -354,6 +391,10 @@ public final class GenericTypeInfo {
 
     /** Resolve both ends of a tuple once the length of the literal is known. */
     public GenericTypeInfo forLength(int length) {
+        GenericTypeInfo resolved = resolve();
+        if (resolved != this) {
+            return resolved.forLength(length);
+        }
         int rest = traits.restIndex;
         if (rest < 0 || length < 0) {
             return this;
@@ -638,7 +679,15 @@ public final class GenericTypeInfo {
             return substitutedTypes.equals(elementTypes.get())
                     ? this : new GenericTypeInfo(kind, keyType, null, () -> substitutedTypes, null).withTraits(traits);
         }
-        return new GenericTypeInfo(kind, keyType, List.of(key, typeArguments), types, members == null ? null : () -> {
+        Object substitutedKey;
+        if (key instanceof ObjectKey object) {
+            Map<String, ElementType> arguments = new LinkedHashMap<>();
+            object.arguments().forEach((name, value) -> arguments.put(name, value.substitute(typeArguments)));
+            substitutedKey = new ObjectKey(object.declaration(), arguments);
+        } else {
+            substitutedKey = List.of(key, typeArguments);
+        }
+        return new GenericTypeInfo(kind, keyType, substitutedKey, types, members == null ? null : () -> {
             Map<String, ElementType> substitutedMembers = new LinkedHashMap<>();
             members.get().forEach((name, type) -> substitutedMembers.put(name, type.substitute(typeArguments)));
             return substitutedMembers;

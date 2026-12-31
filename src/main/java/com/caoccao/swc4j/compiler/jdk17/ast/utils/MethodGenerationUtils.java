@@ -309,7 +309,10 @@ public final class MethodGenerationUtils {
             if (functionBody != null) {
                 context.setSharedDeclarations(BindingAnalyzer.findSharedDeclarations(function.getParams(), functionBody));
             }
-            int[] slots = compiler.getVariableAnalyzer().analyzeParameters(function);
+            boolean shared = functionBody != null && needsSharedEntry(compiler, pats);
+            List<GenericTypeInfo.ElementType> types = compiler.getVariableAnalyzer().inferParameterTypes(pats);
+            int[] masks = new int[shared ? DefaultMaskUtils.getMaskCount(pats.size()) : 0];
+            int[] slots = compiler.getVariableAnalyzer().analyzeParameters(pats, types, List.of(), masks, false);
             ReturnTypeInfo returnTypeInfo = compiler.getClassCollector().getReturnType(function);
             if (returnTypeInfo == null) {
                 returnTypeInfo = compiler.getTypeResolver().analyzeReturnType(function, functionBody);
@@ -323,15 +326,14 @@ public final class MethodGenerationUtils {
             }
             compiler.getVariableAnalyzer().analyzeVariableDeclarations(functionBody.getStmts());
             CodeBuilder code = createCodeBuilder(compiler, classWriter);
-            boolean isOverridable = (accessFlags & (ACC_STATIC | ACC_PRIVATE)) == 0;
-            for (int i = 0; i < slots.length; i++) {
-                GenericTypeInfo.ElementType type = compiler.getTypeResolver().extractParameterElementType(pats.get(i));
-                if (isOverridable && pats.get(i) instanceof Swc4jAstAssignPat assignPat) {
-                    generateMissingArgument(compiler, code, classWriter, assignPat, type, slots[i]);
-                }
-                generateParameterNames(compiler, code, classWriter, pats.get(i), type, slots[i]);
-            }
+            initializeParameters(compiler, code, classWriter, pats, types, slots, masks,
+                    (accessFlags & (ACC_STATIC | ACC_PRIVATE)) == 0);
             generateBody(compiler, code, classWriter, functionBody.getStmts(), returnTypeInfo);
+            if (shared) {
+                finishSharedEntry(compiler, classWriter, code, pats, types, returnTypeInfo, accessFlags, name,
+                        getParameterDescriptors(compiler, declaredFunctions), ast, List.of());
+                return;
+            }
             addMethod(compiler, classWriter, code, getAccessFlags(accessFlags, pats), name, descriptor, ast);
             generateOverloads(compiler, classWriter, pats, returnTypeInfo, accessFlags, name,
                     getParameterDescriptors(compiler, declaredFunctions), ast);
@@ -379,10 +381,9 @@ public final class MethodGenerationUtils {
         List<Integer> presentBranches = List.of(code.getCurrentOffset());
         code.ifnonnull(0);
         code.aload(0);
-        code.newInstance(cp.addClass(ConstantJavaType.JAVA_UTIL_LINKEDHASHMAP));
-        code.dup();
-        code.invokespecial(cp.addMethodRef(ConstantJavaType.JAVA_UTIL_LINKEDHASHMAP,
-                ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V));
+        code.aload(0);
+        code.invokestatic(cp.addMethodRef("com/caoccao/swc4j/compiler/jdk17/ast/utils/ObjectApiUtils",
+                "indexedMembers", "(Lcom/caoccao/swc4j/compiler/jdk17/ast/utils/IndexedValue;)Ljava/util/Map;"));
         code.putfield(fieldRef);
         CodeGeneratorUtils.patchBranches(code, presentBranches);
         code.aload(0);
@@ -412,6 +413,109 @@ public final class MethodGenerationUtils {
             generateDefaultArgument(compiler, code, classWriter, assignPat, type);
             code.astore(slot);
             CodeGeneratorUtils.patchBranches(code, presentBranches);
+        }
+    }
+
+    /** Defaults and the body must use the same destructured bindings and captured variables. */
+    public static boolean needsSharedEntry(ByteCodeCompiler compiler, List<ISwc4jAstPat> pats) {
+        return pats.stream().anyMatch(Swc4jAstAssignPat.class::isInstance)
+                && pats.stream().map(VariableAnalyzer::getParameterPattern).anyMatch(
+                pat -> !(pat instanceof Swc4jAstBindingIdent) || compiler.getMemory().getCompilationContext().isSharedDeclaration(pat));
+    }
+
+    /** Bind each parameter once, in source order, before evaluating the next initializer. */
+    public static void initializeParameters(ByteCodeCompiler compiler, CodeBuilder code, ClassWriter writer,
+                                            List<ISwc4jAstPat> pats, List<GenericTypeInfo.ElementType> types,
+                                            int[] slots, int[] masks, boolean overridable)
+            throws Swc4jByteCodeCompilerException {
+        for (int i = 0; i < slots.length; i++) {
+            var pat = pats.get(i);
+            var type = types.get(i);
+            if (pat instanceof Swc4jAstAssignPat assign) {
+                if (masks.length > 0) {
+                    code.iload(masks[i / DefaultMaskUtils.MASK_SIZE]);
+                    CodeGeneratorUtils.loadInt(code, writer, DefaultMaskUtils.getBit(i));
+                    code.iand();
+                    List<Integer> present = List.of(code.getCurrentOffset());
+                    code.ifeq(0);
+                    generateDefaultArgument(compiler, code, writer, pat, type);
+                    CodeGeneratorUtils.storeVariable(code, slots[i], type.type());
+                    List<Integer> end = CodeGeneratorUtils.generateGoto(code);
+                    CodeGeneratorUtils.patchBranches(code, present);
+                    if (overridable) {
+                        generateMissingArgument(compiler, code, writer, assign, type, slots[i]);
+                    }
+                    CodeGeneratorUtils.patchBranches(code, end);
+                } else if (overridable) {
+                    generateMissingArgument(compiler, code, writer, assign, type, slots[i]);
+                }
+            }
+            generateParameterNames(compiler, code, writer, pat, type, slots[i]);
+        }
+    }
+
+    /**
+     * Put the body in the masked entry. Every public arity supplies its arguments and omission bits
+     * without evaluating a pattern or capturing a parameter in a second frame.
+     */
+    public static void finishSharedEntry(ByteCodeCompiler compiler, ClassWriter writer, CodeBuilder body,
+                                        List<ISwc4jAstPat> pats, List<GenericTypeInfo.ElementType> types,
+                                        ReturnTypeInfo result, int flags, String name, Set<String> declared,
+                                        ISwc4jAst ast, List<CapturedVariable> captures) throws Swc4jByteCodeCompilerException {
+        checkOptionalParameters(compiler, pats);
+        boolean constructor = ConstantJavaMethod.METHOD_INIT.equals(name);
+        boolean isStatic = (flags & ACC_STATIC) != 0;
+        StringBuilder suffix = new StringBuilder();
+        captures.forEach(capture -> suffix.append(capture.type()));
+        String descriptor = getDescriptor(compiler, pats, result).replace(")",
+                DefaultMaskUtils.getMaskedParameters(constructor, pats.size()) + suffix + ")");
+        String maskedName = DefaultMaskUtils.getMaskedName(name);
+        addMethod(compiler, writer, body, flags | ACC_SYNTHETIC, maskedName, descriptor, ast);
+        int target = writer.getConstantPool().addMethodRef(writer.getClassName(), maskedName, descriptor);
+        for (int count = 0; count <= pats.size(); count++) {
+            if (count < pats.size() && !compiler.getTypeResolver().isOmittable(pats, count)) {
+                continue;
+            }
+            String signature = getDescriptor(compiler, pats.subList(0, count), result);
+            if (count < pats.size() && declared.contains(signature.substring(0, signature.indexOf(')') + 1))) {
+                continue;
+            }
+            CodeBuilder code = new CodeBuilder();
+            int[] bits = new int[DefaultMaskUtils.getMaskCount(pats.size())];
+            int slot = 0;
+            if (!isStatic) {
+                code.aload(slot++);
+            }
+            for (int i = 0; i < pats.size(); i++) {
+                String type = types.get(i).type();
+                if (i < count) {
+                    CodeGeneratorUtils.loadParameter(code, slot, type);
+                    slot += CodeGeneratorUtils.getSlotSize(type);
+                } else if (pats.get(i) instanceof Swc4jAstAssignPat) {
+                    CodeGeneratorUtils.loadDefaultValue(code, type);
+                    bits[i / DefaultMaskUtils.MASK_SIZE] |= DefaultMaskUtils.getBit(i);
+                } else {
+                    generateDefaultArgument(compiler, code, writer, pats.get(i), types.get(i));
+                }
+            }
+            for (int mask : bits) {
+                CodeGeneratorUtils.loadInt(code, writer, mask);
+            }
+            if (constructor) {
+                code.aconst_null();
+            }
+            for (var capture : captures) {
+                CodeGeneratorUtils.loadParameter(code, slot, capture.type());
+                slot += CodeGeneratorUtils.getSlotSize(capture.type());
+            }
+            if (isStatic) {
+                code.invokestatic(target);
+            } else {
+                code.invokespecial(target);
+            }
+            CodeGeneratorUtils.generateReturn(code, result);
+            addMethod(compiler, writer, code, count == pats.size() ? getAccessFlags(flags, pats) : flags,
+                    name, signature.replace(")", suffix + ")"), ast, null);
         }
     }
 

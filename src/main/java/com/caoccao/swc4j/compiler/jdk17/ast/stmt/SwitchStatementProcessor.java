@@ -505,16 +505,6 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
      */
     private Object getLabel(ISwc4jAstExpr testExpr, String type) throws Swc4jByteCodeCompilerException {
         ISwc4jAstExpr expr = AstUtils.stripParentheses(testExpr);
-        var context = compiler.getMemory().getCompilationContext();
-        Set<String> visited = new HashSet<>();
-        while (expr instanceof Swc4jAstIdent ident && visited.add(ident.getSym())
-                && context.getInferredType(ident.getSym(), null) != null
-                && context.getVariableDetails(ident.getSym()).constantExpr() != null) {
-            expr = AstUtils.stripParentheses(context.getVariableDetails(ident.getSym()).constantExpr());
-        }
-        if (expr instanceof Swc4jAstNull || compiler.getTypeResolver().isUndefined(expr)) {
-            return NULL_LABEL;
-        }
         Object labelValue = LiteralUtils.getCaseConstant(compiler, expr);
         if (labelValue == LiteralUtils.NULL_CONSTANT) {
             return NULL_LABEL;

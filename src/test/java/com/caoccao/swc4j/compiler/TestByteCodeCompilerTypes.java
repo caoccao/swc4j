@@ -21,10 +21,39 @@ import org.assertj.core.api.Assertions;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import java.util.List;
+
 /**
  * Tests for declared, inferred and narrowed types in compiled programs.
  */
 public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testAddedMembersOfInferredObjects(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type T = { x: int };
+                function use(a: T) {
+                  return a.x;
+                }
+                function f() {
+                  const a = {};
+                  a.x = 1;
+                  return use(a);
+                }""")).isEqualTo(1);
+        assertNotCompilable(jdkVersion, """
+                type T = { x: int };
+                function use(a: T) {
+                  return a.x;
+                }
+                function f() {
+                  const a = {};
+                  a.x = 2;
+                  delete a.x;
+                  return use(a);
+                }""", "do not fit the required object type");
+    }
+
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
     public void testAliasedConditions(JdkVersion jdkVersion) throws Exception {
@@ -546,6 +575,83 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
                 function f() {
                   return show(new Square());
                 }""")).isEqualTo("SQUARE");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testClosedKeyConstraints(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                function get<T, K extends keyof T>(x: T, k: K): T[K] {
+                  return x[k];
+                }
+                function f() {
+                  return get({ a: "s" }, "b");
+                }""",
+                "Invalid literal argument for K");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testCommonMembersAfterPredicates(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Ident = { id: int };
+                function has(x: any): x is Ident {
+                  return x.id !== undefined;
+                }
+                type A = { name: string; id: int };
+                type B = { name: string; other: int };
+                function read(x: A | B) {
+                  if (has(x)) return x.name.toUpperCase();
+                  return "";
+                }
+                function f() {
+                  return read({ name: "a", id: 2 });
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Ident = { id: int };
+                function has(x: any): x is Ident {
+                  return x.id !== undefined;
+                }
+                type A = { name: string; id: int };
+                type B = { name: string; other: int };
+                function read(x: Array<A | B>) {
+                  return x.filter(has).map((a) => a.name.toUpperCase());
+                }
+                function f() {
+                  return read([{ name: "a", id: 2 }, { name: "b", other: 1 }]);
+                }""")).hasToString("[A]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Ident = { id: int };
+                function has(x: any): x is Ident {
+                  return x.id !== undefined;
+                }
+                class User {
+                  id = 2;
+                  name = "a";
+                }
+                class Other {
+                  name = "b";
+                }
+                function read(x: User | Other) {
+                  return has(x) ? x.name.toUpperCase() : "";
+                }
+                function f() {
+                  return read(new User());
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Ident = { id: int };
+                function has(x: any): x is Ident {
+                  return x.id !== undefined;
+                }
+                type A = { name: string; id: int };
+                type B = { name: string; id: int; other: int };
+                function read(x: A | B) {
+                  if (has(x)) return x.name.toUpperCase();
+                  return "";
+                }
+                function f() {
+                  return read({ name: "a", id: 2 });
+                }""")).isEqualTo("A");
     }
 
     @ParameterizedTest
@@ -1296,6 +1402,29 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testEmptySourcesForOptionalObjects(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type T = { x?: int };
+                function use(a: T) {
+                  return a.x ?? 42;
+                }
+                function f() {
+                  const a = {};
+                  return use(a);
+                }""")).isEqualTo(42);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type T = { x?: int };
+                function use(a: T) {
+                  return a.x ?? 42;
+                }
+                class A {}
+                function f() {
+                  return use(new A());
+                }""")).isEqualTo(42);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testErasedUnionNumbers(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 function half(x: unknown) {
@@ -1311,6 +1440,104 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
                   const y: any = x;
                   return y / 2;
                 }""")).isEqualTo(2.5D);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testExpandingRecursiveObjectComparisons(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Link<T> = { v: T; next?: Link<Array<T>> };
+                type Chain<T> = { v: T; next?: Chain<Array<T>> };
+                function same(a: Link<string>) {
+                  const b: Chain<string> = a;
+                  return b.v;
+                }
+                function f() {
+                  return same({ v: "v" });
+                }""")).isEqualTo("v");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Link<T> = { v: T; next?: Link<Array<T>> };
+                type Chain<T> = { v: T; next?: Chain<Array<T>> };
+                function read(x: Link<string>) {
+                  return x.v;
+                }
+                function wrap(a: Chain<string>) {
+                  return read(a);
+                }
+                function f() {
+                  return wrap({ v: "v" });
+                }""")).isEqualTo("v");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Link<T> = { v: T; next?: Link<Array<T>> };
+                type Chain<T> = { v: T; next?: Chain<Array<T>> };
+                function read(a: Link<string>): string;
+                function read(a: any): any {
+                  return a.v;
+                }
+                function wrap(a: Chain<string>) {
+                  return read(a);
+                }
+                function f() {
+                  return wrap({ v: "v" });
+                }""")).isEqualTo("v");
+        assertNotCompilable(jdkVersion, """
+                type L<T> = { next?: L<Array<T>>; v: T };
+                type R<T> = { next?: R<Array<T>>; v: T };
+                function same(a: L<int>) {
+                  const b: R<string> = a;
+                  return b.v;
+                }
+                function f() {
+                  return same({ v: 2 });
+                }""", "do not fit the required object type");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testFilteredClassMembers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Ident {
+                  id: int;
+                }
+                function has(x: any): x is Ident {
+                  return x.id !== undefined;
+                }
+                class User implements Ident {
+                  id = 2;
+                  name = "a";
+                }
+                function f() {
+                  return [new User()].filter(has)[0].name.toUpperCase();
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Ident {
+                  id: int;
+                }
+                function has(x: any): x is Ident {
+                  return x.id !== undefined;
+                }
+                class User {
+                  id = 2;
+                  name = "a";
+                }
+                function f() {
+                  return [new User()].filter(has).map((x) => x.name.toUpperCase());
+                }""")).hasToString("[A]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Ident {
+                  id: int;
+                }
+                function has(x: any): x is Ident {
+                  return x.id !== undefined;
+                }
+                class User {
+                  id = 2;
+                  name = "a";
+                }
+                function f() {
+                  const x = new User();
+                  return has(x) ? x.name.toUpperCase() : "";
+                }""")).isEqualTo("A");
     }
 
     @ParameterizedTest
@@ -1974,6 +2201,104 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testGenericAssignmentArguments(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                class Box<T> {
+                  constructor(public x: T) {}
+                }
+                function f() {
+                  const b: Box<string> = new Box<int>(1);
+                  return b.x.toUpperCase();
+                }""",
+                "The type arguments do not fit the required type Box");
+        assertNotCompilable(jdkVersion, """
+                class Box<T> {
+                  constructor(public x: T) {}
+                }
+                function get(b: Box<string>): string {
+                  return b.x.toUpperCase();
+                }
+                function f() {
+                  return get(new Box<int>(1));
+                }""",
+                "The type arguments do not fit the required type Box");
+        assertNotCompilable(jdkVersion, """
+                interface I<T> {
+                  v: T;
+                }
+                class A<T> implements I<T> {
+                  constructor(public v: T) {}
+                }
+                function f() {
+                  const a: I<string> = new A<int>(1);
+                  return a.v.toUpperCase();
+                }""",
+                "The type arguments do not fit the required type I");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  const a = [1, 2];
+                  const b: Array<string> = a;
+                  return b[0].toUpperCase();
+                }""",
+                "The type arguments do not fit the required type List");
+        assertNotCompilable(jdkVersion, """
+                function get(x: Array<string>): string {
+                  return x[0].toUpperCase();
+                }
+                function f() {
+                  const a = [1, 2];
+                  return get(a);
+                }""",
+                "The type arguments do not fit the required type List");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  const a: Record<string, int> = { x: 1 };
+                  const b: Record<string, string> = a;
+                  return b.x.toUpperCase();
+                }""",
+                "The type arguments do not fit the required type LinkedHashMap");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testGenericIntegerWidening(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function first<T = string>(a: T, b: T): T {
+                  return a;
+                }
+                function f() {
+                  const x: long = 4294967297;
+                  return first(x, 2);
+                }""")).isEqualTo(4294967297L);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function first<T = string>(a: T, b: T): T {
+                  return a;
+                }
+                function f() {
+                  const x: byte = 1;
+                  const a: int = 999;
+                  return first(a, x);
+                }""")).isEqualTo(999);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function first<T = string>(a: T, b: T): T {
+                  return a;
+                }
+                function f() {
+                  return first(4294967297, 2);
+                }""")).isEqualTo(4294967297L);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function first<T = int>(a: T, b: T): T {
+                  return a;
+                }
+                function f() {
+                  const x: long = 4294967297;
+                  const y: int = 2;
+                  return first(x, y);
+                }""")).isEqualTo(4294967297L);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testGenericObjectSpreads(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 function merge<A, B>(a: A, b: B) {
@@ -2551,6 +2876,31 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testInheritedObjectTextMethod(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type T = { toString(): string };
+                function use(a: T) {
+                  return a.toString();
+                }
+                function f() {
+                  const a = { x: 1 };
+                  return use(a);
+                }""")).isEqualTo("[object Object]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type T = { toString(): string };
+                function use(a: T) {
+                  return a.toString();
+                }
+                class A {
+                  x = 1;
+                }
+                function f() {
+                  return use(new A()).startsWith("A@");
+                }""")).isEqualTo(true);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testIntegerArgumentsBeforeGenericDefaults(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 class Box<T = String> {
@@ -3064,6 +3414,31 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
                       return "b";
                   }
                 }""");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testLiteralSelfIndexes(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type R = { 0: string; 1: R[0] };
+                function f() {
+                  const r: R = { 0: "x", 1: "a" };
+                  return r[1].toUpperCase();
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type R = { a: string; b: R[("a")] };
+                function f() {
+                  const r: R = { a: "x", b: "a" };
+                  return r.b.toUpperCase();
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type R = { 0: int; 1: R[0] };
+                function g(x: R[1]) {
+                  return x + 1;
+                }
+                function f() {
+                  return g(2);
+                }""")).isEqualTo(3);
     }
 
     @ParameterizedTest
@@ -3766,6 +4141,35 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testNumericIndexedTypeArguments(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function get<T, K extends keyof T>(x: T, k: K): T[K] {
+                  return x[k];
+                }
+                function f() {
+                  const a: [int, string] = [1, "s"];
+                  return get(a, 1).toUpperCase();
+                }""")).isEqualTo("S");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function get<T, K extends keyof T>(x: T, k: K): T[K] {
+                  return x[k];
+                }
+                function f() {
+                  const a = { 1: "a", 2: 5 };
+                  return get(a, 1).toUpperCase();
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function get<T, K extends keyof T>(x: T, k: K): T[K] {
+                  return x[k];
+                }
+                function f() {
+                  const a: [int, string] = [1, "s"];
+                  return get(a, "1").toUpperCase();
+                }""")).isEqualTo("S");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testNumericKeyTypes(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 type Names = Record<int, String>;
@@ -3793,6 +4197,48 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
                   const names: Record<int, String> = { 1: "a" };
                   return [get(names, 1), get({ x: "b" }, "x")];
                 }""")).hasToString("[a, b]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testNumericTupleConstraints(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function same<T extends [double, long]>(x: T): T {
+                  return x;
+                }
+                function f() {
+                  const a = same([5, 2147483647]);
+                  return [a[0] / 2, a[1] + 1];
+                }""")).isEqualTo(List.of(2.5D, 2147483648D));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function same<T extends [double, string]>(x: T): T {
+                  return x;
+                }
+                function f() {
+                  const a = same([5, "abc"]);
+                  return a[1].toUpperCase() + a[0] / 2;
+                }""")).isEqualTo("ABC2.5");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function first<T extends [double, long]>(x: T): T {
+                  return x;
+                }
+                function f() {
+                  return first([5, 2147483647])[1] + 1;
+                }""")).isEqualTo(2147483648L);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function same<T extends [double, ...string[]]>(x: T): T {
+                  return x;
+                }
+                function f() {
+                  return same([2, "b", "a"])[2].toUpperCase();
+                }""")).isEqualTo("A");
+        assertNotCompilable(jdkVersion, """
+                function same<T extends [double, string]>(x: T): T {
+                  return x;
+                }
+                function f() {
+                  return same([2, 4]);
+                }""", "Type int cannot be converted to String");
     }
 
     @ParameterizedTest
@@ -4113,6 +4559,165 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testOptionalReadsOnIntersections(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: int;
+                }
+                class A {
+                  y: int = 2;
+                }
+                class B extends A {
+                  x: int = 1;
+                }
+                function read(a: I & A) {
+                  return a?.y;
+                }
+                function f() {
+                  return read(new B());
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: int;
+                }
+                class A {
+                  get y() {
+                    return 2;
+                  }
+                }
+                class B extends A {
+                  x: int = 1;
+                }
+                function read(a: I & A) {
+                  return a?.y;
+                }
+                function f() {
+                  return read(new B());
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: int;
+                }
+                class A {
+                  y: int = 2;
+                }
+                class B extends A implements I {
+                  x: int = 1;
+                }
+                function read(a: I & A) {
+                  return a?.y;
+                }
+                function f() {
+                  return read(new B());
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: int;
+                }
+                interface J {
+                  y: int;
+                }
+                class B {
+                  x = 1;
+                  y = 2;
+                }
+                function read(a: I & J) {
+                  return a?.y;
+                }
+                function f() {
+                  return read(new B());
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: int;
+                }
+                class A {
+                  y: int = 2;
+                }
+                class B extends A {
+                  x: int = 1;
+                }
+                function read(a: A & I) {
+                  return a?.x;
+                }
+                function f() {
+                  return read(new B());
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: int;
+                }
+                interface J {
+                  y: int;
+                }
+                class B {
+                  x = 1;
+                  y = 2;
+                }
+                function read(a: I & J) {
+                  return a?.["y"];
+                }
+                function f() {
+                  return read(new B());
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: int;
+                }
+                interface J {
+                  y: int;
+                }
+                class B {
+                  x = 1;
+                  y = 2;
+                }
+                function read(a: (I & J) | null) {
+                  return a?.y;
+                }
+                function f() {
+                  return [read(null), read(new B())];
+                }""")).hasToString("[null, 2]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOptionalSourcesForRequiredProperties(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                type T = { x: string };
+                function use(a: T) {
+                  return a.x.toUpperCase();
+                }
+                function f() {
+                  const a: { x?: string } = {};
+                  return use(a);
+                }""",
+                "The members of Object do not fit the required object type");
+        assertNotCompilable(jdkVersion, """
+                type T = { x: int };
+                function use(a: T) {
+                  return a.x;
+                }
+                function f() {
+                  const a: { x?: int } = {};
+                  return use(a);
+                }""",
+                "The members of Object do not fit the required object type");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type T = { x: int };
+                function use(a: T) {
+                  return a.x;
+                }
+                function g(a: { x?: int }) {
+                  if ("x" in a) return use(a);
+                  return 0;
+                }
+                function f() {
+                  return g({ x: 1 });
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testPredicatesWithOmittedParameters(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface User {
@@ -4293,6 +4898,137 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testReadonlyPredicates(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                type Ident = { id: int };
+                function has(x: any): x is Ident {
+                  return x.id !== undefined;
+                }
+                function f() {
+                  const x = { id: 2, name: "a" } as const;
+                  if (has(x)) x.id++;
+                  return x.id;
+                }""",
+                "Cannot change x.id");
+        assertNotCompilable(jdkVersion, """
+                type Ident = { id: int };
+                function has(x: any): x is Ident {
+                  return x.id !== undefined;
+                }
+                function f() {
+                  const x = { id: 2, name: "a" } as const;
+                  if (has(x)) delete x.id;
+                  return x.id;
+                }""",
+                "Cannot change x.id");
+        assertNotCompilable(jdkVersion, """
+                type Ident = { id: int };
+                function has(x: any): x is Ident {
+                  return x.id !== undefined;
+                }
+                function f() {
+                  const x = { id: 2, name: "a" } as const;
+                  if (has(x)) x.id = 3;
+                  return x.id;
+                }""",
+                "Cannot change x.id");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testRecordFirstIntersectionMembers(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                interface I {
+                  x: int;
+                }
+                function f() {
+                  const a: Record<string, int> & I = { y: 2 };
+                  return a.x;
+                }""",
+                "The property x of the interface I & LinkedHashMap is missing");
+        assertNotCompilable(jdkVersion, """
+                interface I {
+                  x: int;
+                }
+                function f() {
+                  const a: Record<string, any> & I = { x: "oops", y: 2 };
+                  const b: I = a;
+                  return b.x;
+                }""",
+                "Type String cannot be converted to int");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: string;
+                }
+                function f() {
+                  const a: Record<string, any> & I = { x: "hello", y: 2 };
+                  return a.x.toUpperCase();
+                }""")).isEqualTo("HELLO");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: string;
+                }
+                function f() {
+                  const a: Record<string, any> & I = { x: "hello", y: 2 };
+                  a.x = 3;
+                  return a.x;
+                }""")).isEqualTo("3");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testRecordIntersectionDeletion(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: int;
+                }
+                function use(a: I) {
+                  return a.x;
+                }
+                function f() {
+                  const a: I & Record<string, int> = { x: 1, y: 2 };
+                  return delete a.y;
+                }""")).isEqualTo(true);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: int;
+                }
+                function use(a: I) {
+                  return a.x;
+                }
+                function f() {
+                  const a: I & Record<string, int> = { x: 1, y: 2 };
+                  const d = delete a["y"];
+                  return [d, "y" in a];
+                }""")).hasToString("[true, false]");
+        assertNotCompilable(jdkVersion, """
+                interface I {
+                  x: int;
+                }
+                function use(a: I) {
+                  return a.x;
+                }
+                function f() {
+                  const a: Record<string, int> & I = { x: 1, y: 2 };
+                  const d = delete a.x;
+                  return [d, a.x, JSON.stringify(a)];
+                }""",
+                "Cannot delete required property x");
+        assertNotCompilable(jdkVersion, """
+                interface I {
+                  x: int;
+                }
+                function f() {
+                  const a: Record<string, int> & I = { x: 1, y: 2 };
+                  const b: I = a;
+                  delete a.x;
+                  return b.x;
+                }""",
+                "Cannot delete required property x");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testRecursiveAliasesInArrowParameters(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 type Tree<T> = { value: T; children: Array<Tree<T>> };
@@ -4318,6 +5054,22 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
                 function f() {
                   return new Printer().print({ value: "a", children: [] });
                 }""")).isEqualTo("a");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testRecursiveArgumentInference(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type NodeA<T> = { v: T; next?: NodeA<Array<T>> };
+                function id<T>(x: NodeA<T>): T {
+                  return x.v;
+                }
+                function asB(a: NodeA<string>) {
+                  return id(a);
+                }
+                function f() {
+                  return asB({ v: "v" });
+                }""")).isEqualTo("v");
     }
 
     @ParameterizedTest
@@ -4355,6 +5107,46 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
                 function f() {
                   return check({ id: 1 });
                 }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testRequiredPropertiesOfContextualObjects(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                type T = { x: int };
+                function use(a: T) {
+                  return a.x;
+                }
+                function f() {
+                  return use({});
+                }""",
+                "Missing required property x");
+        assertNotCompilable(jdkVersion, """
+                type T = { x: int };
+                function use(a: T) {
+                  return a.x;
+                }
+                function f() {
+                  return use({ y: 1 });
+                }""",
+                "Missing required property x");
+        assertNotCompilable(jdkVersion, """
+                type T = { x: int };
+                function use(a: T) {
+                  return a.x;
+                }
+                function f() {
+                  const a = { y: 1 };
+                  return use({ ...a });
+                }""",
+                "Missing required property x");
+        assertNotCompilable(jdkVersion, """
+                type T = { x: int };
+                function f() {
+                  const a: T = {};
+                  return a.x;
+                }""",
+                "Missing required property x");
     }
 
     @ParameterizedTest
@@ -4710,6 +5502,47 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testSecondaryIntersectionRequirements(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                interface I {
+                  x: int;
+                }
+                interface A {
+                  y: int;
+                }
+                class B {
+                  x: int = 1;
+                  y: int = 2;
+                }
+                function use(a: I & A) {
+                  return a.x + a.y;
+                }
+                function f() {
+                  const b = { x: 1 };
+                  return use(b);
+                }""",
+                "Missing or incompatible member y");
+        assertNotCompilable(jdkVersion, """
+                interface I {
+                  x: int;
+                }
+                class A {
+                  y: int = 2;
+                }
+                class B {
+                  x: int = 1;
+                }
+                function use(a: I & A) {
+                  return a.x + a.y;
+                }
+                function f() {
+                  return use(new B());
+                }""",
+                "The value must extend A");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testSelfReferentialAliasQueries(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 type Item = { id: int; parent: Item["id"] | null; name: String };
@@ -4762,6 +5595,64 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
                   const list: List = [];
                   return list.length;
                 }""", "The default type of T refers to itself");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSharedRecordIntersectionStorage(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: int;
+                }
+                function f() {
+                  const a: I & Record<string, int> = { x: 1, y: 2 };
+                  const b: Record<string, int> = a;
+                  return b.y;
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: int;
+                }
+                function f() {
+                  const a: I & Record<string, int> = { x: 1, y: 2 };
+                  const b: Record<string, int> = a;
+                  b.y = 3;
+                  return a.y;
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: int;
+                }
+                function use(a: Record<string, int>) {
+                  return a.y;
+                }
+                function f() {
+                  const a: I & Record<string, int> = { x: 1, y: 2 };
+                  return use(a);
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: int;
+                }
+                function use(a: Record<string, int> & I) {
+                  return a.y;
+                }
+                function f() {
+                  const a: I & Record<string, int> = { x: 1, y: 2 };
+                  return use(a);
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: int;
+                  m(): int;
+                }
+                function f() {
+                  const a: I & Record<string, any> = { x: 1, y: 2, m() { return this.x; } };
+                  const b: Record<string, any> = a;
+                  b.x = 4;
+                  a.y = 5;
+                  return [a.m(), b.y, b.x];
+                }""")).isEqualTo(List.of(4, 5, 4));
     }
 
     @ParameterizedTest
@@ -4842,6 +5733,65 @@ public class TestByteCodeCompilerTypes extends BaseTestCompilePrograms {
                 function f() {
                   return [new User("a"), new User("b")].filter(hasId).map((user) => user.name.toUpperCase());
                 }""")).hasToString("[A, B]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testStructuralTypeArgumentBounds(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                function first<T extends { a: int }>(x: T): int {
+                  return x.a;
+                }
+                function f() {
+                  return first({ a: 5.5 });
+                }""",
+                "Type argument does not satisfy the constraint of T");
+        assertNotCompilable(jdkVersion, """
+                function first<T extends { a: int }>(x: T): int {
+                  return x.a;
+                }
+                function f() {
+                  return first({ a: "abc" });
+                }""",
+                "Type argument does not satisfy the constraint of T");
+        assertNotCompilable(jdkVersion, """
+                function first<T extends { a: int }>(x: T): int {
+                  return x.a;
+                }
+                function f() {
+                  return first<{ a: string }>({ a: "abc" });
+                }""",
+                "Type argument does not satisfy the constraint of T");
+        assertNotCompilable(jdkVersion, """
+                class C<T extends { id: int }> {
+                  constructor(public x: T) {}
+                  get(): int {
+                    return this.x.id;
+                  }
+                }
+                function f() {
+                  return new C({ name: "a" }).get();
+                }""",
+                "Type argument does not satisfy the constraint of T");
+        assertNotCompilable(jdkVersion, """
+                class C<T extends { id: int }> {
+                  constructor(public x: T) {}
+                  get(): int {
+                    return this.x.id;
+                  }
+                }
+                function f() {
+                  return new C({ id: 1.75 }).get();
+                }""",
+                "Type argument does not satisfy the constraint of T");
+        assertNotCompilable(jdkVersion, """
+                function first<T extends Array<double>>(a: T): double {
+                  return a[0];
+                }
+                function f() {
+                  return first(["abc"]);
+                }""",
+                "Type argument does not satisfy the constraint of T");
     }
 
     @ParameterizedTest

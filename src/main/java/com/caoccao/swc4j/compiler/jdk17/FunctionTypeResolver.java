@@ -225,7 +225,7 @@ public final class FunctionTypeResolver {
         if (samInfo.isVarArgs()) {
             for (var candidate : reference.methods()) {
                 var target = candidate.methodInfo();
-                if (target.isVarArgs() || target.isDefaultOverload()) {
+                if (target.isDefaultOverload() || !target.isStatic()) {
                     continue;
                 }
                 if (acceptsRest(samInfo, target)) {
@@ -708,7 +708,7 @@ public final class FunctionTypeResolver {
         var toInfo = getSamInfo(toType);
         var fromInfo = toInfo == null ? null : getSamInfo(getFunctionInterface(fromType));
         return fromInfo != null && !ClassHierarchyUtils.isAssignable(compiler, fromType, toType)
-                && (toInfo.isVarArgs() && !fromInfo.isVarArgs() && acceptsRest(toInfo, toMethodInfo(fromInfo))
+                && (toInfo.isVarArgs() && acceptsRest(toInfo, toMethodInfo(fromInfo))
                 || ForwardingUtils.isForwardable(compiler, toInfo.paramTypes(), toInfo.returnType(), toMethodInfo(fromInfo)));
     }
 
@@ -718,7 +718,7 @@ public final class FunctionTypeResolver {
         String element = TypeConversionUtils.getArrayElementType(sam.paramTypes().get(fixed));
         List<String> expanded = new ArrayList<>(sam.paramTypes().subList(0, fixed));
         int count = ScoreUtils.parseParameterDescriptors(target.descriptor()).size();
-        while (expanded.size() < count) {
+        while (expanded.size() < count || target.isVarArgs() && expanded.size() == fixed) {
             expanded.add(element);
         }
         return ForwardingUtils.isForwardable(compiler, expanded, sam.returnType(), target);

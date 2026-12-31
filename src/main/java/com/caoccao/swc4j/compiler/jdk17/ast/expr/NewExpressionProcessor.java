@@ -137,6 +137,11 @@ public final class NewExpressionProcessor extends BaseAstProcessor<Swc4jAstNewEx
                     compiler, typeInfo.getTypeParams(), constructor.methodInfo(), args, inherited);
             typeArguments.replaceAll(argument -> argument.substitute(types));
         }
+        if (isDeclared && !typeArguments.isEmpty()) {
+            var receiver = new GenericTypeInfo.ElementType(type, GenericTypeInfo.ofClass(typeArguments));
+            HeritageUtils.checkBounds(compiler, typeInfo.getTypeParams(),
+                    compiler.getMemberResolver().getTypeArguments(receiver, internalName));
+        }
         // The values of a Java class have the methods of Java
         return new GenericTypeInfo.ElementType(
                 type, isDeclared && typeArguments.isEmpty() ? null : GenericTypeInfo.ofClass(typeArguments));

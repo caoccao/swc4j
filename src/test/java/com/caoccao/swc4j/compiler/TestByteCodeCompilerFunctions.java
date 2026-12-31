@@ -20,6 +20,7 @@ import org.assertj.core.api.Assertions;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -27,6 +28,53 @@ import java.util.stream.IntStream;
  * Tests for calls, parameters and function values in compiled programs.
  */
 public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testAdaptingRestToRest(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function add(...b: Array<any>) {
+                  return b.length;
+                }
+                function f() {
+                  const g: (a: int, ...n: Array<any>) => int = add;
+                  return [g(1), g(1, 2), g(1, 2, 3)];
+                }""")).isEqualTo(List.of(1, 2, 3));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const add = (...b: Array<any>) => b.length;
+                function f() {
+                  const g: (a: int, ...n: Array<any>) => int = add;
+                  return [g(1), g(1, 2), g(1, 2, 3)];
+                }""")).isEqualTo(List.of(1, 2, 3));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function add(...b: Array<int>) {
+                  return b.length;
+                }
+                function f() {
+                  const g: (a: int, ...n: Array<int>) => int = add;
+                  return [g(1), g(1, 2), g(1, 2, 3)];
+                }""")).isEqualTo(List.of(1, 2, 3));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function add(a: int, ...b: Array<int>) {
+                  return a + b.length;
+                }
+                function f() {
+                  const g: (...n: Array<int>) => int = add;
+                  return [g(1), g(1, 2), g(1, 2, 3)];
+                }""")).isEqualTo(List.of(1, 2, 3));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const add = (a: int, ...b: Array<int>) => a + b.length;
+                function f() {
+                  const g: (...n: Array<int>) => int = add;
+                  return [g(1), g(1, 2), g(1, 2, 3)];
+                }""")).isEqualTo(List.of(1, 2, 3));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const g: (a: int, ...n: Array<int>) => int = (...b: Array<int>) => b.length;
+                  return g(3, 4, 5);
+                }""")).isEqualTo(3);
+    }
+
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
     public void testAdditionalArguments(JdkVersion jdkVersion) throws Exception {
@@ -283,6 +331,32 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testCommonDefaultedPrimitiveSignatures(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(flag: boolean) {
+                  return flag ? () => 1 : (n: int = 2) => n;
+                }
+                function f() {
+                  return [g(true)(), g(false)(), g(false)(4)];
+                }""")).isEqualTo(List.of(1, 2, 4));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(flag: boolean) {
+                  return flag ? () => 1 : (n: int = 2) => n;
+                }
+                function f() {
+                  return g(false)(undefined);
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(flag: boolean) {
+                  return flag ? (x: int) => x : (x: int, y: int = 4) => x + y;
+                }
+                function f() {
+                  return [g(true)(2), g(false)(2)];
+                }""")).isEqualTo(List.of(2, 6));
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testCommonFunctionArity(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 function operation(name: String) {
@@ -309,6 +383,32 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
                 function f() {
                   return [STEPS[0](7), STEPS[1](1)];
                 }""")).hasToString("[5, 2]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testCommonRestSignatures(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(flag: boolean) {
+                  return flag ? () => 1 : (...n: Array<int>) => n.length;
+                }
+                function f() {
+                  return g(false)(1, 2, 3);
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(flag: boolean) {
+                  return flag ? (x: int) => x : (x: int, ...n: Array<int>) => x + n.length;
+                }
+                function f() {
+                  return [g(true)(2, 3), g(false)(2, 3)];
+                }""")).isEqualTo(List.of(2, 3));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(flag: boolean) {
+                  return flag ? (...n: Array<int>) => n.length : (...n: Array<int>) => "" + n.length;
+                }
+                function f() {
+                  return g(false)(1, 2, 3);
+                }""")).isEqualTo("3");
     }
 
     @ParameterizedTest
@@ -888,6 +988,66 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testDestructuringOnceWithDefaults(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                let calls = 0;
+                function next() {
+                  return ++calls;
+                }
+                function g({ x = next() }: { x?: int }, y = x) {
+                  return [x, y, calls];
+                }
+                function f() {
+                  return g({});
+                }""")).isEqualTo(List.of(1, 1, 1));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                let calls = 0;
+                function next() {
+                  return ++calls;
+                }
+                class A {
+                  v: int;
+                  constructor({ x = next() }: { x?: int }, public y = x) {
+                    this.v = x;
+                  }
+                }
+                function f() {
+                  const a = new A({});
+                  return [a.v, a.y, calls];
+                }""")).isEqualTo(List.of(1, 1, 1));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                let calls = 0;
+                function next() {
+                  return ++calls;
+                }
+                function g([x = next()]: Array<int>, y = x) {
+                  return [x, y, calls];
+                }
+                function f() {
+                  return g([]);
+                }""")).isEqualTo(List.of(1, 1, 1));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g({ x }: { x: int }, y = ++x, z = x) {
+                  return [x, y, z];
+                }
+                function f() {
+                  return g({ x: 1 });
+                }""")).isEqualTo(List.of(2, 2, 2));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                let calls = 0;
+                function next() {
+                  return ++calls;
+                }
+                function g({ x = next() }: { x?: int } = {}) {
+                  return [x, calls];
+                }
+                function f() {
+                  return g();
+                }""")).isEqualTo(List.of(1, 1));
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testDynamicFunctionWrites(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 class Field {
@@ -1417,6 +1577,33 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
                 export function f(): int {
                   return g(1)
                 }""")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testMissingRestArgumentsAndNullableDefaults(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function get(a: string | null = "a") {
+                  return "" + a;
+                }
+                function f() {
+                  const g: (...a: Array<string | null>) => string = get;
+                  return [g(), g(null), g("b")];
+                }""")).isEqualTo(List.of("a", "null", "b"));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function get(a: string | null = "a", b: string | null = "b") {
+                  return "" + a + b;
+                }
+                function f() {
+                  const g: (...a: Array<string | null>) => string = get;
+                  return [g(), g("c"), g(null), g(null, "c")];
+                }""")).hasToString("[ab, cb, nullb, nullc]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const get = (a: string | null = "a", b: string | null = "b") => "" + a + b;
+                function f() {
+                  const g: (...a: Array<string | null>) => string = get;
+                  return [g(), g("c"), g(null), g(null, "c")];
+                }""")).hasToString("[ab, cb, nullb, nullc]");
     }
 
     @ParameterizedTest
@@ -2003,6 +2190,286 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
                   send("a");
                   return log;
                 }""")).hasToString("[5, a]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOverloadsWithDisjointOptionalMembers(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: { v?: int }): int;
+                function g(x: { w: string }): string;
+                function g(x: any): any {
+                  return "w" in x ? "b" : 1;
+                }
+                function f() {
+                  return g({ w: "v" }).toUpperCase();
+                }""")).isEqualTo("B");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOverloadsWithInferredCallbackResults(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: () => int): int;
+                function g(x: () => string): string;
+                function g(x: () => any): any {
+                  return x();
+                }
+                function f() {
+                  return g((): string => "b");
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: () => int): int;
+                function g(x: () => string): string;
+                function g(x: () => any): any {
+                  return x();
+                }
+                function f() {
+                  return g(() => "b").toUpperCase();
+                }""")).isEqualTo("B");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOverloadsWithInheritedArguments(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class B<T> {
+                  constructor(public value: T) {}
+                }
+                class S extends B<string> {}
+                function g(x: B<int>): int;
+                function g(x: B<string>): string;
+                function g(x: any): any {
+                  return x.value;
+                }
+                function f() {
+                  return g(new S("b"));
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class B<T> {
+                  constructor(public value: T) {}
+                }
+                class S extends B<string> {}
+                function g(x: B<int>): int;
+                function g(x: B<string>): string;
+                function g(x: any): any {
+                  return x.value;
+                }
+                function f() {
+                  return g(new S("b")).toUpperCase();
+                }""")).isEqualTo("B");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOverloadsWithNestedUnknowns(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: { v: int }): int;
+                function g(x: { v: string }): string;
+                function g(x: any): any {
+                  return x.v;
+                }
+                function f() {
+                  const b: { v: any } = { v: "b" };
+                  return g(b);
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: Array<int>): int;
+                function g(x: Array<string>): string;
+                function g(x: any): any {
+                  return x[0];
+                }
+                function f() {
+                  const b: Array<any> = ["b"];
+                  return g(b);
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: Record<string, int>): int;
+                function g(x: Record<string, string>): string;
+                function g(x: any): any {
+                  return x.a;
+                }
+                function f() {
+                  const b: Record<string, any> = { a: "b" };
+                  return g(b);
+                }""")).isEqualTo("b");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOverloadsWithNullableStrings(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string): int;
+                function g(x: string | null): int | string;
+                function g(x: any): any {
+                  return x === null ? "b" : 1;
+                }
+                function use(x: string | null) {
+                  return g(x);
+                }
+                function f() {
+                  return use(null);
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string): int;
+                function g(x: string | null): int | string;
+                function g(x: any): any {
+                  return x === null ? "b" : 1;
+                }
+                function f() {
+                  const a: string | null = null;
+                  return g(a);
+                }""")).isEqualTo("b");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOverloadsWithRecordKeys(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: Record<number, string>): int;
+                function g(x: Record<string, string>): string;
+                function g(x: any): any {
+                  return "k" in x ? "b" : 1;
+                }
+                function f() {
+                  const b: Record<string, string> = { k: "b" };
+                  return g(b);
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: Record<number, string>): int;
+                function g(x: Record<string, string>): string;
+                function g(x: any): any {
+                  return "k" in x ? "b" : 1;
+                }
+                function f() {
+                  const b: Record<string, string> = { k: "b" };
+                  return g(b).toUpperCase();
+                }""")).isEqualTo("B");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOverloadsWithStructuralRestElements(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(...x: Array<{ a: int }>): int;
+                function g(...x: Array<{ b: string }>): string;
+                function g(...x: Array<any>): any {
+                  return x[0].b ?? 1;
+                }
+                function f() {
+                  return g({ b: "k" });
+                }""")).isEqualTo("k");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(...x: Array<{ a: int }>): int;
+                function g(...x: Array<{ b: string }>): string;
+                function g(...x: Array<any>): any {
+                  return x[0].b ?? 1;
+                }
+                function f() {
+                  return g({ b: "k" }, { b: "l" });
+                }""")).isEqualTo("k");
+        assertNotCompilable(jdkVersion, """
+                function g(...x: Array<{ a: int }>): int;
+                function g(...x: Array<{ b: string }>): string;
+                function g(...x: Array<any>): any {
+                  return x[0].b ?? 1;
+                }
+                function f() {
+                  return g({ z: true });
+                }""",
+                "No overload of g accepts these arguments");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOverloadsWithTupleLengths(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: [int, int]): int;
+                function g(x: Array<int>): int | string;
+                function g(x: any): any {
+                  return x.length === 2 ? 1 : "b";
+                }
+                function f() {
+                  const b: Array<int> = [1, 2, 3];
+                  return g(b);
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: [int, int]): int;
+                function g(x: Array<int>): int | string;
+                function g(x: any): any {
+                  return x.length === 2 ? 1 : "b";
+                }
+                function f() {
+                  const b: Array<int> = [1, 2, 3];
+                  const result = g(b);
+                  return typeof result === "string" ? result.toUpperCase() : "other";
+                }""")).isEqualTo("B");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOverloadsWithTypedDiscriminants(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: { kind: "a" }): int;
+                function g(x: { kind: "b" }): string;
+                function g(x: any): any {
+                  return x.kind === "a" ? 1 : "b";
+                }
+                function f() {
+                  const b: { kind: "b" } = { kind: "b" };
+                  return g(b);
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: { kind: "a" }): int;
+                function g(x: { kind: "b" }): string;
+                function g(x: any): any {
+                  return x.kind === "a" ? 1 : "b";
+                }
+                function f() {
+                  const b: { kind: "b" } = { kind: "b" };
+                  return g(b).toUpperCase();
+                }""")).isEqualTo("B");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testParameterQueriesInSignatures(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string, y: typeof x = x) {
+                  return y.toUpperCase();
+                }
+                function f() {
+                  return g("a");
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  constructor(public x: string, public y: typeof x = x) {}
+                }
+                function f() {
+                  return new A("a").y.toUpperCase();
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: { v: string }, y: typeof x.v = x.v) {
+                  return y.toUpperCase();
+                }
+                function f() {
+                  return g({ v: "a" });
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: string, y: typeof x) {
+                  return y.toUpperCase();
+                }
+                function f() {
+                  return g("a", "b");
+                }""")).isEqualTo("B");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                let x: string = "z";
+                function g(x: int, y: typeof x = x) {
+                  return y + 1;
+                }
+                function f() {
+                  return g(2);
+                }""")).isEqualTo(3);
     }
 
     @ParameterizedTest

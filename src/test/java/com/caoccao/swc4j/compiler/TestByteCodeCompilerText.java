@@ -16,9 +16,12 @@
 
 package com.caoccao.swc4j.compiler;
 
+import com.caoccao.swc4j.exceptions.JsTypeError;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+
+import java.util.List;
 
 /**
  * Tests for the text of numbers, lists, objects and errors in compiled programs.
@@ -512,6 +515,67 @@ public class TestByteCodeCompilerText extends BaseTestCompilePrograms {
                   };
                   return o[t]
                 }""")).isEqualTo("x");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testObjectPrimitiveConversion(JdkVersion jdkVersion) throws Exception {
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  const a = { toString: "hi" };
+                  return a.toString();
+                }""",
+                "toString is not a function");
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                function f() {
+                  const a = { toString: "hi" };
+                  return "" + a;
+                }""")).isInstanceOf(JsTypeError.class).hasMessageContaining("Cannot convert object to primitive value");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const a = { toString: () => 1.0 };
+                  return ["" + a, "" + 1.0];
+                }""")).isEqualTo(List.of("1", "1"));
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                function f() {
+                  const a = { toString: () => ({ x: 1 }) };
+                  return "" + a;
+                }""")).isInstanceOf(JsTypeError.class).hasMessageContaining("Cannot convert object to primitive value");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOwnToStringReturnTypes(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const x = { toString: () => 42 };
+                  return x.toString() + 1;
+                }""")).isEqualTo(43);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const a = { toString: () => 42 };
+                  return typeof a.toString();
+                }""")).isEqualTo("number");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const a = { toString: () => 42 };
+                  return a.toString?.();
+                }""")).isEqualTo(42);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const a = { toString: () => 1.0 };
+                  return a.toString?.();
+                }""")).isEqualTo(1.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const a = { toString: () => 42 };
+                  return a["toString"]?.();
+                }""")).isEqualTo(42);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const a = { toString: () => true };
+                  return a.toString?.();
+                }""")).isEqualTo(true);
     }
 
     @ParameterizedTest

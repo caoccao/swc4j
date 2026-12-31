@@ -21,6 +21,8 @@ import org.assertj.core.api.Assertions;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import java.util.List;
+
 import java.util.Arrays;
 
 /**
@@ -1354,6 +1356,58 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   c.x = 7;
                   return c.y + a.x;
                 }""")).isEqualTo("s7");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testCheckedWritablePropertyBridges(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                interface I {
+                  x: double;
+                }
+                class A implements I {
+                  x: int = 1;
+                }
+                function f() {
+                  const b: I = new A();
+                  b.x = 1.5;
+                  return b.x;
+                }""")).isInstanceOf(JsTypeError.class).hasMessageContaining("without losing precision");
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                interface Box<T> {
+                  x: T;
+                }
+                class A implements Box<double> {
+                  x: int = 1;
+                }
+                function f() {
+                  const b: Box<double> = new A();
+                  b.x = 1.5;
+                  return b.x;
+                }""")).isInstanceOf(JsTypeError.class).hasMessageContaining("without losing precision");
+        Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
+                type Double = number;
+                type P = { x: Double };
+                class A implements P {
+                  x = 1;
+                }
+                function f() {
+                  const x: P = new A();
+                  x.x = 1.5;
+                  return x.x;
+                }""")).isInstanceOf(JsTypeError.class).hasMessageContaining("without losing precision");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x: number;
+                }
+                class A implements I {
+                  x: int = 1;
+                }
+                function f() {
+                  const a: I = new A();
+                  a.x = 2.0;
+                  return a.x;
+                }""")).isEqualTo(2.0D);
     }
 
     @ParameterizedTest
@@ -4202,6 +4256,38 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testOptionalFieldsAndAccessorNames(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  x?: string;
+                }
+                class B implements A {
+                  getX(): string {
+                    return "hello";
+                  }
+                }
+                function f() {
+                  const b = new B();
+                  const a: A = b;
+                  a.x = "b";
+                  return [a.x, b.getX(), JSON.stringify(a)];
+                }""")).hasToString("[b, hello, {\"x\":\"b\"}]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  x?: string;
+                }
+                class B implements A {
+                  setX(s: string): void {}
+                }
+                function f() {
+                  const a: A = new B();
+                  a.x = "b";
+                  return [a.x, JSON.stringify(a)];
+                }""")).hasToString("[b, {\"x\":\"b\"}]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testOptionalMemberCreationOrder(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface P {
@@ -4251,6 +4337,94 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   p.b = null;
                   return JSON.stringify(p);
                 }""")).isEqualTo("{\"a\":1,\"b\":null}");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testOptionalMethodOverloadSelection(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  m?(x: int): int;
+                  m?(x: double): double;
+                }
+                function f() {
+                  const a: A = { m: (x: any): any => x };
+                  const d: double = 3.5;
+                  return a.m?.(d);
+                }""")).isEqualTo(3.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  m?(x: int): int;
+                  m?(x: double): double;
+                }
+                function f() {
+                  const a: A = { m: (x: any): any => x };
+                  const d: double = 3.5;
+                  return a["m"]?.(d);
+                }""")).isEqualTo(3.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  m?(x: int): int;
+                  m?(x: double): double;
+                }
+                function f() {
+                  const a: A = {};
+                  const d: double = 3.5;
+                  return a.m?.(d);
+                }""")).isNull();
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  m?(x: int): int;
+                  m?(x: string): string;
+                }
+                function f() {
+                  const a: A = {};
+                  return a.m?.("b") ?? "fallback";
+                }""")).isEqualTo("fallback");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  m?(x: int): int;
+                  m?(x: string): string;
+                }
+                function f() {
+                  const a: A = { m: (x: any): any => x };
+                  return a.m?.("b");
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  m?(x: int): int;
+                  m?(x: int, y: int): string;
+                }
+                function f() {
+                  const a: A = { m: (x: any, y: any = null): any => y === null ? x : "" + x + y };
+                  return a.m?.(1, 2);
+                }""")).isEqualTo("12");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  m?(x: int): int;
+                  m?(x: string): string;
+                }
+                function f() {
+                  let i = 0;
+                  const a: A = {};
+                  a.m?.(++i);
+                  return i;
+                }""")).isEqualTo(0);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                let hits = 0;
+                interface I {
+                  m?(x: int): int;
+                }
+                class A {
+                  get m(): (x: int) => int {
+                    hits++;
+                    return (x: int) => x;
+                  }
+                }
+                function f() {
+                  const a: I = new A();
+                  return [a.m?.(4), hits];
+                }""")).isEqualTo(List.of(4, 1));
     }
 
     @ParameterizedTest
@@ -4564,6 +4738,51 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testOverloadedMethodSpreads(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  m(x: int): int;
+                  m(x: string): string;
+                }
+                function f() {
+                  const src: P = { m: (x: any): any => x };
+                  const a: P = { m: (x: any): any => typeof x === "string" ? "old" : 3, ...src };
+                  return a.m(7);
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  m(x: int): int;
+                  m(x: string): string;
+                }
+                function f() {
+                  const a: A = { m: (x: any): any => x };
+                  const b: A = { ...a };
+                  return b.m("b");
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  m(x: int): int;
+                  m(x: string): string;
+                }
+                function f() {
+                  const src = { m: (x: any): any => x };
+                  const a: A = { ...src };
+                  return a.m("b");
+                }""")).isEqualTo("b");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface P {
+                  m(x: int): int;
+                  m(x: string): string;
+                }
+                function f() {
+                  const src: P = { m: (x: any): any => x };
+                  const a: P = { m: (x: any): any => typeof x === "string" ? "old" : 3, ...src };
+                  return a.m("yes");
+                }""")).isEqualTo("yes");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testOverloadedObjectMethods(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface Parser {
@@ -4604,6 +4823,107 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testOwnToStringInSpreads(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  a: int;
+                  toString(): string;
+                }
+                function f() {
+                  const a: A = {
+                    a: 1,
+                    toString() {
+                      return "P" + this.a;
+                    },
+                  };
+                  const b: A = { ...a, a: 2 };
+                  return [b.toString(), "" + b];
+                }""")).hasToString("[P2, P2]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  a: int;
+                  toString(): string;
+                }
+                function f() {
+                  const a = { a: 1, toString: () => "custom" };
+                  const b: A = { ...a };
+                  return [b.toString(), "" + b];
+                }""")).hasToString("[custom, custom]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  a: int;
+                  toString(): string;
+                }
+                function f() {
+                  const a: A = {
+                    a: 1,
+                    toString() {
+                      return "P" + this.a;
+                    },
+                  };
+                  const b: A = { ...a };
+                  return ["toString" in b, b.toString()];
+                }""")).hasToString("[true, P1]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testParentAliasesInClassExpressions(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type P = ({ x: int });
+                class C implements P {
+                  x = 2;
+                }
+                function f() {
+                  const c: P = new C();
+                  return c.x;
+                }""")).isEqualTo(2);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type P = { x: int };
+                type Q = P & ({ y: int });
+                class C implements Q {
+                  x = 2;
+                  y = 3;
+                }
+                function f() {
+                  const c: Q = new C();
+                  return c.x + c.y;
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type P = { x: int };
+                function f() {
+                  const a: P = new (class implements P {
+                    x = 2;
+                  })();
+                  return a.x;
+                }""")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testQuotedAndNestedOverloadedMethods(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type P = { "parse"(v: int): int; "parse"(v: string): string };
+                function f() {
+                  const p: P = { parse: (v: any): any => v };
+                  return [p.parse(1) + 1, p.parse("a").toUpperCase()];
+                }""")).hasToString("[2, A]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type P = { parse(v: int): int; parse(v: string): string } & { x: int };
+                function f() {
+                  const p: P = { x: 1, parse: (v: any): any => v };
+                  return [p.parse(1) + 1, p.parse("a").toUpperCase()];
+                }""")).hasToString("[2, A]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type P = ({ parse(v: int): int; parse(v: string): string });
+                function f() {
+                  const p: P = { parse: (v: any): any => v };
+                  return [p.parse(1) + 1, p.parse("a").toUpperCase()];
+                }""")).hasToString("[2, A]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testReadonlyFieldsForProperties(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThatThrownBy(() -> run(jdkVersion, "$", """
                 interface P {
@@ -4632,6 +4952,41 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   return p.x;
                 }"""))
                 .isInstanceOf(JsTypeError.class).hasMessage("Cannot assign to read only property x of B");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testRecursiveNumericOverrides(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Link<T> = { v: T; next?: Link<Array<T>> };
+                type Chain<T> = { v: T; next?: Chain<Array<T>> };
+                interface I {
+                  read(x: Link<string>): string;
+                }
+                class A implements I {
+                  read(x: Chain<string>): string {
+                    return x.v;
+                  }
+                }
+                function f() {
+                  const a: I = new A();
+                  return a.read({ v: "v" });
+                }""")).isEqualTo("v");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Link<T> = { v: T; next?: Link<Array<T>> };
+                type Chain<T> = { v: T; next?: Chain<Array<T>> };
+                interface I {
+                  read(x: Link<string>): string;
+                }
+                class A {
+                  read(x: Chain<string>): string {
+                    return x.v;
+                  }
+                }
+                function f() {
+                  const a: I = new A();
+                  return a.read({ v: "v" });
+                }""")).isEqualTo("v");
     }
 
     @ParameterizedTest
@@ -4784,6 +5139,122 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testRequiredAndOptionalParents(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                interface Opt {
+                  m?(): string;
+                }
+                interface Req {
+                  m(): string;
+                }
+                class A implements Opt, Req {}
+                function f() {
+                  const a: Req = new A();
+                  return a.m();
+                }""",
+                "Class A is not abstract and does not implement m(): String of Req");
+        assertNotCompilable(jdkVersion, """
+                interface Opt {
+                  x?: string;
+                }
+                interface Req {
+                  x: string;
+                }
+                class A implements Opt, Req {}
+                function f() {
+                  const a: Req = new A();
+                  return a.x.toUpperCase();
+                }""",
+                "Class A is not abstract and does not implement getX(): String of Req");
+        assertNotCompilable(jdkVersion, """
+                interface Opt {
+                  m?(): string;
+                }
+                interface Req {
+                  m(): string;
+                }
+                interface Both extends Opt, Req {}
+                class A implements Both {}
+                function f() {
+                  const a: Req = new A();
+                  return a.m();
+                }""",
+                "Class A is not abstract and does not implement m(): String of Req");
+        assertNotCompilable(jdkVersion, """
+                interface Opt {
+                  m?(): string;
+                }
+                class A implements Opt {}
+                interface Req {
+                  m(): string;
+                }
+                class B extends A implements Req {}
+                function f() {
+                  const a: Req = new B();
+                  return a.m();
+                }""",
+                "Class B is not abstract and does not implement m(): String of Req");
+        assertNotCompilable(jdkVersion, """
+                interface Req {
+                  x: string;
+                }
+                interface Opt extends Req {
+                  x?: string;
+                }
+                class A implements Opt {}
+                function f() {
+                  const a: Req = new A();
+                  return a.x.toUpperCase();
+                }""",
+                "Class A is not abstract and does not implement getX(): String of Req");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testRequiredOverridesInSpreads(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  x?: string;
+                }
+                interface B extends A {
+                  x: string;
+                }
+                function f() {
+                  const a: B = { x: "a" };
+                  const b: B = { ...a };
+                  return b.x;
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  m?(): string;
+                }
+                interface B extends A {
+                  m(): string;
+                }
+                function f() {
+                  const a: B = { m: () => "a" };
+                  const b: B = { ...a };
+                  return b.m();
+                }""")).isEqualTo("a");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  x?: string;
+                }
+                interface B extends A {
+                  x: string;
+                }
+                interface C {
+                  x: string;
+                }
+                function f() {
+                  const a: B = { x: "ok" };
+                  const b: C = { ...a };
+                  return b.x;
+                }""")).isEqualTo("ok");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testRestParametersOfInterfaceMethods(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 interface L {
@@ -4830,6 +5301,25 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testSpecializedCollectionOverrides(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                interface Take<T> {
+                  take(x: Array<T>): double;
+                }
+                class A implements Take<double> {
+                  take(x: Array<int>): double {
+                    return x[0];
+                  }
+                }
+                function f() {
+                  const a: Take<double> = new A();
+                  return a.take([2.5]);
+                }""",
+                "The method take of A cannot override the method of Take");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testSpecializedJavaInterfaceResults(JdkVersion jdkVersion) throws Exception {
         assertNotCompilable(jdkVersion, """
                 import { Supplier } from "java.util.function";
@@ -4865,6 +5355,33 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   let p: P = new C();
                   return p.get().length;
                 }""")).isEqualTo(2);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSpecializedPropertyImplementations(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                interface Box<T> {
+                  x: T;
+                }
+                class A implements Box<string> {
+                  x: int = 1;
+                }
+                function f() {
+                  const b: Box<string> = new A();
+                  return b.x.toUpperCase();
+                }""",
+                "Field x does not match the property of Box");
+        assertNotCompilable(jdkVersion, """
+                type P<T> = { x: T };
+                class C implements P<string> {
+                  x = 2;
+                }
+                function f() {
+                  const c: P<string> = new C();
+                  return c.x.toUpperCase();
+                }""",
+                "Field x does not match the property of P");
     }
 
     @ParameterizedTest
@@ -5119,6 +5636,35 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   let p: P = { ...side(), x: 2 };
                   return n;
                 }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testStaticAndOptionalFields(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  x?: string;
+                }
+                class B implements A {
+                  static x = "a";
+                }
+                function f() {
+                  const a: A = new B();
+                  a.x = "b";
+                  return [B.x, a.x];
+                }""")).hasToString("[a, b]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface I {
+                  x?: string;
+                }
+                class A implements I {
+                  static x: string = "inside";
+                }
+                function f() {
+                  const a: I = new A();
+                  a.x = "x";
+                  return a.x;
+                }""")).isEqualTo("x");
     }
 
     @ParameterizedTest
@@ -5405,6 +5951,81 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
                   let p: P = new C();
                   return p.m(42);
                 }""")).isEqualTo("long");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testStructuralOverrideContracts(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                interface Take {
+                  take(x: { a: string }): string;
+                }
+                class A implements Take {
+                  take(x: { b: string }): string {
+                    return x.b.toUpperCase();
+                  }
+                }
+                function f() {
+                  const a: Take = new A();
+                  return a.take({ a: "a" });
+                }""",
+                "The method take of A cannot override the method of Take");
+        assertNotCompilable(jdkVersion, """
+                interface Take {
+                  take(x: { a: string }): string;
+                }
+                class A {
+                  take(x: { b: string }): string {
+                    return x.b.toUpperCase();
+                  }
+                }
+                function f() {
+                  const a: Take = new A();
+                  return a.take({ a: "a" });
+                }""",
+                "Type A cannot be converted to Take");
+        assertNotCompilable(jdkVersion, """
+                interface Take {
+                  take(x: Array<string>): string;
+                }
+                class A implements Take {
+                  take(x: Array<int>): string {
+                    return "" + (x[0] + 1);
+                  }
+                }
+                function f() {
+                  const a: Take = new A();
+                  return a.take(["a"]);
+                }""",
+                "The method take of A cannot override the method of Take");
+        assertNotCompilable(jdkVersion, """
+                interface Get {
+                  get(): Array<string>;
+                }
+                class A implements Get {
+                  get(): Array<int> {
+                    return [1];
+                  }
+                }
+                function f() {
+                  const a: Get = new A();
+                  return a.get()[0].toUpperCase();
+                }""",
+                "The method get of A cannot override the method of Get");
+        assertNotCompilable(jdkVersion, """
+                interface Get {
+                  get(): { x: string };
+                }
+                class A implements Get {
+                  get(): { y: int } {
+                    return { y: 1 };
+                  }
+                }
+                function f() {
+                  const a: Get = new A();
+                  return a.get().x.toUpperCase();
+                }""",
+                "The method get of A cannot override the method of Get");
     }
 
     @ParameterizedTest

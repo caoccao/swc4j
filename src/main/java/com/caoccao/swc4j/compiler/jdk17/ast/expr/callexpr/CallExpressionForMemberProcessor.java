@@ -55,6 +55,7 @@ import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LineNumberUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralTypeUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.StringApiUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
@@ -151,6 +152,7 @@ public final class CallExpressionForMemberProcessor {
      * @param typeArgs    the type arguments
      * @param returnTypeInfo the wanted type or null
      * @param hasReceiver true if the receiver is already on the stack
+     * @param missingMethod branches to the null result when an optional method is absent, or null for a required call
      * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public void generate(
@@ -161,7 +163,7 @@ public final class CallExpressionForMemberProcessor {
             List<Swc4jAstExprOrSpread> args,
             Optional<Swc4jAstTsTypeParamInstantiation> typeArgs,
             ReturnTypeInfo returnTypeInfo,
-            boolean hasReceiver) throws Swc4jByteCodeCompilerException {
+            boolean hasReceiver, List<Integer> missingMethod) throws Swc4jByteCodeCompilerException {
         MemberCall call = resolve(ast, memberExpr, args);
         if (!call.alternatives.isEmpty()) {
             if (!hasReceiver) {
@@ -186,7 +188,7 @@ public final class CallExpressionForMemberProcessor {
             call.location.generateKey(code, classWriter);
             call.location.generateLoad(code, classWriter);
         }
-        generateResolved(code, classWriter, ast, memberExpr, args, typeArgs, returnTypeInfo, call);
+        generateResolved(code, classWriter, ast, memberExpr, args, typeArgs, returnTypeInfo, call, missingMethod);
     }
 
     /**
@@ -269,7 +271,7 @@ public final class CallExpressionForMemberProcessor {
                     alternative.location.generateKey(code, classWriter);
                     alternative.location.generateLoad(code, classWriter);
                 }
-                generateResolved(code, classWriter, ast, memberExpr, evaluatedArgs, typeArgs, null, alternative);
+                generateResolved(code, classWriter, ast, memberExpr, evaluatedArgs, typeArgs, null, alternative, null);
                 String resultType = inferElementType(ast, memberExpr, evaluatedArgs, typeArgs, alternative).type();
                 if (ConstantJavaType.ABBR_VOID.equals(returnType)) {
                     code.discardTo(depth);
@@ -325,7 +327,7 @@ public final class CallExpressionForMemberProcessor {
             List<Swc4jAstExprOrSpread> args,
             Optional<Swc4jAstTsTypeParamInstantiation> typeArgs,
             ReturnTypeInfo returnTypeInfo,
-            MemberCall call) throws Swc4jByteCodeCompilerException {
+            MemberCall call, List<Integer> missingMethod) throws Swc4jByteCodeCompilerException {
         if (call.location != null) {
             functionalInterfaceProcessor.generateCall(code, classWriter, ast, functionalInterfaceProcessor
                     .resolveTypeArguments(call.location.getElementType(), typeArgs, args), args);
@@ -340,8 +342,14 @@ public final class CallExpressionForMemberProcessor {
                 code.ldc(cp.addString(call.methodName));
                 code.ldc(receiverClass);
                 code.invokestatic(cp.addMethodRef("com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionApiUtils",
-                        "prepareMember", "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;"));
+                        missingMethod == null ? "prepareMember" : "prepareOptionalMember",
+                        "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;"));
                 code.checkcast(receiverClass);
+                if (missingMethod != null) {
+                    code.dup();
+                    missingMethod.add(code.getCurrentOffset());
+                    code.ifnull(0);
+                }
             } else if (!args.isEmpty()) {
                 code.dup();
                 code.invokestatic(cp.addMethodRef("java/util/Objects", "requireNonNull", "(Ljava/lang/Object;)Ljava/lang/Object;"));
@@ -548,6 +556,15 @@ public final class CallExpressionForMemberProcessor {
         MemberResolver memberResolver = compiler.getMemberResolver();
         String receiverType = receiver.type();
         if (isTextConversion(receiverType, memberName, args)) {
+            var members = receiver.genericTypeInfo() == null ? null : receiver.genericTypeInfo().getMembers();
+            if (members != null && members.containsKey(memberName)
+                    && !LiteralTypeUtils.inheritedText(memberName, members.get(memberName))) {
+                ValueLocation location = getFunctionLocation(ValueLocation.of(compiler, memberExpr, receiver));
+                if (location == null) {
+                    throw getException(memberExpr, "toString is not a function");
+                }
+                return MemberCall.ofLocation(receiver, name, location);
+            }
             return new MemberCall(receiverType, receiver, name, arguments, null, null, null, true, List.of());
         }
         if (receiverType == null || TypeConversionUtils.isPrimitiveType(receiverType)

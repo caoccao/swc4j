@@ -429,7 +429,7 @@ public final class MemberResolver {
             }
             var actual = compiler.getTypeResolver().inferElementType(arg.expr());
             var info = actual.genericTypeInfo();
-            if (ArithmeticUtils.isUnknown(compiler, actual) || info != null && info.getVariable() != null
+            if (hasUnknownArgument(actual, new HashSet<>())
                     || ClassHierarchyUtils.isAssignable(compiler, arg.type(), ConstantJavaType.LJAVA_UTIL_LIST)
                     && (info == null || info.getElementType() == null)) {
                 dynamic = true;
@@ -468,13 +468,37 @@ public final class MemberResolver {
         return method;
     }
 
+    /** Unknown nested values can leave several erased overloads applicable. */
+    private boolean hasUnknownArgument(GenericTypeInfo.ElementType type, Set<Object> seen) {
+        var info = type.genericTypeInfo();
+        if (ArithmeticUtils.isUnknown(compiler, type) || info != null && (info.getVariable() != null || info.isNullable())) {
+            return true;
+        }
+        if (info == null || !seen.add(info.getTraversalKey())) {
+            return false;
+        }
+        if (info.getMembers() != null) {
+            return info.getMembers().values().stream().anyMatch(member -> hasUnknownArgument(member, seen));
+        }
+        return (info.isArray() || info.isRecord() || type.isKind(GenericTypeInfo.Kind.CLASS))
+                && info.getElementTypes().stream().anyMatch(element -> hasUnknownArgument(element, seen));
+    }
+
     private boolean acceptsArguments(Swc4jAstFunction declaration, MethodInfo signature, List<Argument> args)
             throws Swc4jByteCodeCompilerException {
         List<String> types = ScoreUtils.parseParameterDescriptors(signature.descriptor());
-        for (int i = 0; i < Math.min(args.size(), types.size()); i++) {
-            GenericTypeInfo info = signature.signature().getParameterTypeInfo(i);
+        for (int i = 0; i < args.size() && (i < types.size() || signature.isVarArgs()); i++) {
+            int index = Math.min(i, types.size() - 1);
+            GenericTypeInfo info = signature.signature().getParameterTypeInfo(index);
             Argument arg = args.get(i);
-            if (arg.expr() == null || signature.isVarArgs() && i == types.size() - 1) {
+            if (arg.expr() == null) {
+                continue;
+            }
+            if (signature.isVarArgs() && i >= types.size() - 1) {
+                if (info != null && info.getElementType() != null
+                        && !LiteralTypeUtils.isFitting(compiler, arg.expr(), info.getElementType())) {
+                    return false;
+                }
                 continue;
             }
             // The JVM descriptor alone cannot distinguish null, object and any.
@@ -501,10 +525,15 @@ public final class MemberResolver {
                 }
                 continue;
             }
+            var parameter = new GenericTypeInfo.ElementType(types.get(i), info);
             if (info.getKind() == GenericTypeInfo.Kind.FUNCTION) {
+                var result = compiler.getArrowExpressionProcessor().inferReturnType(arg.expr(), parameter);
+                if (result != null && !ConstantJavaType.ABBR_VOID.equals(info.getReturnType().type())
+                        && !LiteralTypeUtils.isFittingType(compiler, result, info.getReturnType())) {
+                    return false;
+                }
                 continue;
             }
-            var parameter = new GenericTypeInfo.ElementType(types.get(i), info);
             if (parameter.equals(GenericTypeInfo.ElementType.NULL_RESULT) ? !arg.isNull()
                     : !LiteralTypeUtils.isFitting(compiler, arg.expr(), parameter)) {
                 return false;
@@ -713,6 +742,13 @@ public final class MemberResolver {
             int paramCount = functionTypeResolver.getParameterCount(arg.expr());
             return functionParamTypes.size() == paramCount ? PHASE_STRICT
                     : functionParamTypes.size() > paramCount ? PHASE_LOOSE : PHASE_CAST;
+        }
+        if (arg.expr() != null && ConstantJavaType.LJAVA_UTIL_LINKEDHASHMAP.equals(paramType)) {
+            var source = compiler.getTypeResolver().inferElementType(arg.expr());
+            if (source.isKind(GenericTypeInfo.Kind.INTERSECTION)
+                    && source.genericTypeInfo().getElementTypes().stream().anyMatch(part -> part.isKind(GenericTypeInfo.Kind.RECORD))) {
+                return PHASE_STRICT;
+            }
         }
         int phase = getTypePhase(arg.type(), paramType);
         if (phase != PHASE_NONE && phase != PHASE_CAST) {

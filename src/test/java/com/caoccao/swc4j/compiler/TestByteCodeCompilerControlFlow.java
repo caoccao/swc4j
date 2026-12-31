@@ -27,6 +27,41 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testAssertedCallInOptionalChain(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  m(x: int): int {
+                    return x;
+                  }
+                }
+                function f() {
+                  const a = new A();
+                  return a?.m!(1);
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  m(x: int): int;
+                  m(x: string): string;
+                  m(x: any): any {
+                    return x;
+                  }
+                }
+                function f() {
+                  const a: A | null = null;
+                  return a?.m!("x") ?? "skipped";
+                }""")).isEqualTo("skipped");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface A {
+                  m(x: int): int;
+                }
+                function f() {
+                  const a: A = { m: (x) => x };
+                  return a?.m!(1);
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testBigIntCaseOnObject(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 function g(x: Object): String {
@@ -1733,6 +1768,189 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testSwitchBitwiseAndBigIntExpressions(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const N = 2.0;
+                function f() {
+                  const x = N << 1;
+                  switch (x) {
+                    case N << 1:
+                      return 1;
+                    default:
+                      return 0;
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const N = 2.0;
+                function f() {
+                  const x = N & 3;
+                  switch (x) {
+                    case N & 3:
+                      return 1;
+                    default:
+                      return 0;
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const A: number = 4294967295.0;
+                function f() {
+                  switch (4294967295.0) {
+                    case A >>> 0:
+                      return 1;
+                    default:
+                      return 0;
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const N = 2n;
+                function f() {
+                  const x = N << 1n;
+                  switch (x) {
+                    case N << 1n:
+                      return 1;
+                    default:
+                      return 0;
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const N = 2n;
+                function f() {
+                  const x = +N;
+                  switch (x) {
+                    case +N:
+                      return 1;
+                    default:
+                      return 0;
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const N = 2n;
+                function f() {
+                  const x = N + 1;
+                  switch (x) {
+                    case N + 1:
+                      return 1;
+                    default:
+                      return 0;
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const N = 0;
+                function f() {
+                  const x = !N;
+                  switch (x) {
+                    case !N:
+                      return 1;
+                    default:
+                      return 0;
+                  }
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchConstantScopes(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const X = 1;
+                const Y = X + 1;
+                function f() {
+                  const X = 2;
+                  switch (Y) {
+                    case Y:
+                      return 1;
+                    default:
+                      return 0;
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const X = 1;
+                class A {
+                  static readonly Y = X + 1;
+                }
+                function f() {
+                  const X = 2;
+                  switch (A.Y) {
+                    case A.Y:
+                      return 1;
+                    default:
+                      return 0;
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const X = 1;
+                function f() {
+                  const Y = X + 1;
+                  {
+                    const X = 2;
+                    switch (Y) {
+                      case Y:
+                        return 1;
+                      default:
+                        return 0;
+                    }
+                  }
+                }""")).isEqualTo(1);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                namespace A {
+                  const X = 3;
+                  export const Y = X + 1;
+                }
+                const X = 1;
+                function f() {
+                  switch (A.Y) {
+                    case A.Y:
+                      return 1;
+                    default:
+                      return 0;
+                  }
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchExactLongText(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const X: long = 9007199254740993;
+                const Y = "" + X;
+                function f() {
+                  switch (Y) {
+                    case Y:
+                      return "yes";
+                    default:
+                      return Y;
+                  }
+                }""")).isEqualTo("yes");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const X: long = 9007199254740993;
+                const Y = `${X}`;
+                function f() {
+                  switch (Y) {
+                    case Y:
+                      return "yes";
+                    default:
+                      return Y;
+                  }
+                }""")).isEqualTo("yes");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchFloatRounding(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const Y: float = 16777216 as float;
+                const Z = Y + 1;
+                function f() {
+                  switch (Z - Y) {
+                    case Z - Y:
+                      return "yes";
+                    default:
+                      return "" + (Z - Y);
+                  }
+                }""")).isEqualTo("yes");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testSwitchLabels(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): int {
@@ -1816,6 +2034,58 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
                 function f() {
                   return g(undefined);
                 }""")).isEqualTo(4);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchLongComplements(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const N: long = 4294967296;
+                function f() {
+                  const x = ~N;
+                  switch (x) {
+                    case ~N:
+                      return "yes";
+                    default:
+                      return "" + x;
+                  }
+                }""")).isEqualTo("yes");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const A: long = 4294967296;
+                const B = ~A;
+                function f() {
+                  switch (B) {
+                    case B:
+                      return 1;
+                    default:
+                      return 0;
+                  }
+                }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSwitchNumericCasts(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const X = 1.9 as int;
+                function f() {
+                  switch (X) {
+                    case X:
+                      return "yes";
+                    default:
+                      return "" + X;
+                  }
+                }""")).isEqualTo("yes");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const X = 257 as byte;
+                function f() {
+                  switch (X) {
+                    case X:
+                      return "yes";
+                    default:
+                      return "" + X;
+                  }
+                }""")).isEqualTo("yes");
     }
 
     @ParameterizedTest

@@ -257,6 +257,9 @@ final class MemberApiUtils {
             Field field = null;
             try {
                 field = clazz.getField(JvmNameUtils.encode(key));
+                if (Modifier.isStatic(field.getModifiers())) {
+                    field = clazz.getField(JvmNameUtils.getOptionalFieldName(key));
+                }
                 if (Modifier.isStatic(field.getModifiers())
                         || !Modifier.isPublic(field.getDeclaringClass().getModifiers())) {
                     field = null;
@@ -448,7 +451,9 @@ final class MemberApiUtils {
                 return JvmNameUtils.decode(field.getName().substring(prefix.length()));
             }
         }
-        return JvmNameUtils.decode(field.getName());
+        String prefix = JvmNameUtils.getOptionalFieldName("");
+        return JvmNameUtils.decode(field.getName().startsWith(prefix)
+                ? field.getName().substring(prefix.length()) : field.getName());
     }
 
     /**
@@ -641,7 +646,7 @@ final class MemberApiUtils {
     }
 
     /** A reflected argument or write must fit the actual integer type of the member. */
-    private static Object convertChecked(String name, Object value, Class<?> type) {
+    static Object convertChecked(String name, Object value, Class<?> type) {
         Object converted = convert(value, type);
         if (value instanceof Number number && converted instanceof Number result && value != converted
                 && type != float.class && type != Float.class && type != double.class && type != Double.class

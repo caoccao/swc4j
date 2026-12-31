@@ -23,6 +23,7 @@ import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaDescriptor;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaMethod;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
+import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
 import com.caoccao.swc4j.compiler.jdk17.LocalVariableTable;
 import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.*;
@@ -244,6 +245,11 @@ public final class BridgeMethodProcessor {
                     for (MemberResolver.ResolvedMethod method : compiler.getMemberResolver().getMethodsByJvmName(
                             superType, methodInfo.methodName())) {
                         String message = getOverrideProblem(methodInfo, method.methodInfo());
+                        if (message == null && methodInfo.getParameterDescriptor().equals(method.methodInfo().getParameterDescriptor())
+                                && !method.methodInfo().isDefaultOverload() && !compiler.getInterfaceAdapterResolver()
+                                .fitsNestedContract(typeInfo.getInternalName(), method.owner(), method.methodInfo(), methodInfo)) {
+                            message = "its parameter or result types do not match the inherited signature";
+                        }
                         if (message != null) {
                             throw getException(ast, "The method " + entry.getKey() + " of " + typeInfo.getAlias()
                                     + " cannot override the method of " + method.owner().replace('/', '.') + ", because "
@@ -277,6 +283,9 @@ public final class BridgeMethodProcessor {
                         InheritedMethod method = new InheritedMethod(owner, entry.getKey(), methodInfo,
                                 propertyNames.get(methodInfo), typeInfo.isOptionalMethod(methodInfo), false);
                         InheritedMethod otherMethod = methods.putIfAbsent(getKey(methodInfo), method);
+                        if (otherMethod != null && otherMethod.isOptional && !method.isOptional && methodInfo.isAbstract()) {
+                            methods.put(getKey(methodInfo), method);
+                        }
                         if (otherMethod != null && typeInfo.isInterface() && isAmbiguous(method, otherMethod)) {
                             // The interfaces were compiled at different times
                             throw getException(ast, "The members " + method.name + " of " + owner.replace('/', '.')
@@ -463,13 +472,21 @@ public final class BridgeMethodProcessor {
             }
             MemberResolver.ResolvedField propertyField = findPropertyField(typeInfo, method);
             if (propertyField != null) {
+                var field = propertyField.fieldInfo();
+                var expected = methodInfo.getReturnElementType().substitute(compiler.getMemberResolver().getTypeArguments(
+                        new GenericTypeInfo.ElementType("L" + internalName + ";", null), method.owner));
+                var actual = new GenericTypeInfo.ElementType(field.descriptor(), field.genericTypeInfo());
+                if (!ConstantJavaType.ABBR_VOID.equals(expected.type())
+                        && !LiteralTypeUtils.isFittingType(compiler, actual, expected)) {
+                    throw getException(ast, "Field " + field.name() + " does not match the property of " + method.owner);
+                }
                 generateAccessor(classWriter, ast, methodInfo, propertyField);
                 continue;
             }
             Optional<MethodInfo> accessor = getPropertyImplementation(internalName, method);
             // Without a property, a method with the name of the accessor implements it
             List<MethodInfo> implementations = accessor.map(List::of).orElseGet(
-                    () -> Stream.of(method.name, getPropertyName(method.name))
+                    () -> method.isOptional && method.propertyName != null ? List.of() : Stream.of(method.name, getPropertyName(method.name))
                             .flatMap(name -> getImplementations(internalName, name).stream()).toList());
             if (implementations.stream().anyMatch(candidate -> getKey(candidate).equals(getKey(methodInfo)))) {
                 continue;
@@ -544,8 +561,20 @@ public final class BridgeMethodProcessor {
                 CodeGeneratorUtils.patchBranches(code, presentBranches);
             }
             CodeGeneratorUtils.loadParameter(code, 1, type);
-            ValueConversionUtils.convert(compiler, code, classWriter, ast, type, fieldInfo.descriptor());
-            ValueConversionUtils.convert(compiler, code, classWriter, ast, fieldInfo.descriptor(), storedType);
+            String primitive = TypeConversionUtils.getPrimitiveType(storedType);
+            if (TypeConversionUtils.isNumericPrimitive(primitive) && !ArithmeticUtils.isFloatingPoint(primitive)
+                    && !type.equals(storedType) && !compiler.getMemberResolver().isNumericWidening(type, storedType)) {
+                ValueConversionUtils.convert(compiler, code, classWriter, ast, type, ConstantJavaType.LJAVA_LANG_OBJECT);
+                var cp = classWriter.getConstantPool();
+                code.ldc(cp.addString(JvmNameUtils.decode(fieldInfo.name())));
+                code.ldc(cp.addClass(TypeConversionUtils.descriptorToInternalName(TypeConversionUtils.getWrapperType(primitive))));
+                code.invokestatic(cp.addMethodRef("com/caoccao/swc4j/compiler/jdk17/ast/utils/ObjectApiUtils",
+                        "checkedWrite", "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/Object;"));
+                ValueConversionUtils.convert(compiler, code, classWriter, ast, ConstantJavaType.LJAVA_LANG_OBJECT, storedType);
+            } else {
+                ValueConversionUtils.convert(compiler, code, classWriter, ast, type, fieldInfo.descriptor());
+                ValueConversionUtils.convert(compiler, code, classWriter, ast, fieldInfo.descriptor(), storedType);
+            }
             code.putfield(fieldRef);
             code.returnVoid();
         } else {
@@ -887,7 +916,9 @@ public final class BridgeMethodProcessor {
         MethodInfo methodInfo = method.methodInfo;
         List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
         String accessorType = paramTypes.isEmpty() ? methodInfo.returnType() : paramTypes.get(0);
-        String fieldName = JvmNameUtils.encode(method.propertyName);
+        var owner = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(classWriter.getClassName());
+        String fieldName = owner != null && owner.getField(method.propertyName) != null
+                ? JvmNameUtils.getOptionalFieldName(method.propertyName) : JvmNameUtils.encode(method.propertyName);
         String fieldType = optionalFieldTypes.computeIfAbsent(fieldName, name -> {
             classWriter.addField(MethodGenerationUtils.ACC_PUBLIC | MethodGenerationUtils.ACC_SYNTHETIC, name, accessorType);
             return accessorType;

@@ -401,6 +401,21 @@ public class LocalVariableTable {
         }
 
         /**
+         * Limit name resolution to the block that declared a constant and its enclosing scopes.
+         *
+         * @param name the visible constant
+         * @return the scopes that can be used to evaluate its initializer
+         */
+        public Scopes atDeclaration(String name) {
+            for (int i = scopes.size() - 1; i >= 0; i--) {
+                if (scopes.get(i).containsKey(name)) {
+                    return i == scopes.size() - 1 ? this : new Scopes(scopes.subList(0, i + 1));
+                }
+            }
+            return empty();
+        }
+
+        /**
          * Get the scopes of a position that does not see any variable.
          *
          * @return the scopes

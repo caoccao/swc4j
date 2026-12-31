@@ -325,6 +325,14 @@ public abstract class ValueLocation {
     public static ValueLocation of(
             ByteCodeCompiler compiler, Swc4jAstMemberExpr memberExpr, GenericTypeInfo.ElementType objType)
             throws Swc4jByteCodeCompilerException {
+        return of(compiler, memberExpr, objType, (code, writer) ->
+                compiler.getExpressionProcessor().generateValue(code, writer, memberExpr.getObj(), objType.type()));
+    }
+
+    /** Resolve a member with a caller-provided receiver, for instance the non-null branch of an optional chain. */
+    public static ValueLocation of(ByteCodeCompiler compiler, Swc4jAstMemberExpr memberExpr,
+                                   GenericTypeInfo.ElementType objType, CodePart receiver)
+            throws Swc4jByteCodeCompilerException {
         if (objType.type() == null) {
             return null;
         }
@@ -336,7 +344,7 @@ public abstract class ValueLocation {
             if (visible.isKind(GenericTypeInfo.Kind.INTERSECTION) && type.isKind(GenericTypeInfo.Kind.RECORD)) {
                 // A generated instance stores its index entries separately from the declared fields.
                 return narrow(compiler, memberExpr, new EntryLocation(compiler, memberExpr,
-                        (code, writer) -> compiler.getExpressionProcessor().generateValue(code, writer, memberExpr.getObj(), objType.type()),
+                        receiver,
                         GenericTypeInfo.ElementType.OBJECT.withTypeInfo(type.genericTypeInfo()),
                         memberExpr.getProp() instanceof Swc4jAstComputedPropName key ? key.getExpr() : null,
                         getMemberName(compiler, memberExpr)));
@@ -346,8 +354,7 @@ public abstract class ValueLocation {
                     memberExpr.getProp() instanceof Swc4jAstComputedPropName computedPropName
                             ? computedPropName.getExpr() : null,
                     (code, classWriter) -> {
-                        compiler.getExpressionProcessor().generateValue(
-                                code, classWriter, memberExpr.getObj(), objType.type());
+                        receiver.generate(code, classWriter);
                         // The members of the other types of an intersection need a cast
                         ValueConversionUtils.generateCast(
                                 compiler, code, classWriter, memberExpr, objType.type(), type.type());
@@ -845,6 +852,10 @@ public abstract class ValueLocation {
     /**
      * An optional method of an interface, whose value is null if the object does not have it.
      */
+    public boolean isOptionalMethod() {
+        return this instanceof OptionalMethodLocation;
+    }
+
     private static final class OptionalMethodLocation extends ReceiverLocation {
         private final String name;
 

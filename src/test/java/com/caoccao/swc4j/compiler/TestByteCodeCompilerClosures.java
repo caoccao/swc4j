@@ -20,6 +20,8 @@ import org.assertj.core.api.Assertions;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import java.util.List;
+
 /**
  * Tests for scopes, captured variables and arrow functions in compiled programs.
  */
@@ -1048,6 +1050,52 @@ public class TestByteCodeCompilerClosures extends BaseTestCompilePrograms {
                   }
                   return e+1
                 }""")).isEqualTo("b1");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSharedParameterInDefaults(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: int, next = () => ++x) {
+                  return [next(), x, next(), x];
+                }
+                function f() {
+                  return g(2);
+                }""")).isEqualTo(List.of(3, 3, 4, 4));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: int, next: () => int = () => x) {
+                  x = 7;
+                  return next();
+                }
+                function f() {
+                  return g(2);
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class A {
+                  v: int;
+                  constructor(x: int, next: () => int = () => x) {
+                    x = 7;
+                    this.v = next();
+                  }
+                }
+                function f() {
+                  return new A(2).v;
+                }""")).isEqualTo(7);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: int, y: () => int = () => x) {
+                  const z = () => ++x;
+                  return [y(), z(), y()];
+                }
+                function f() {
+                  return g(2);
+                }""")).isEqualTo(List.of(2, 3, 3));
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: int, fn: () => int = () => ++x, z = fn()) {
+                  return [x, z, fn(), x];
+                }
+                function f() {
+                  return g(2);
+                }""")).isEqualTo(List.of(3, 3, 4, 4));
     }
 
     @ParameterizedTest

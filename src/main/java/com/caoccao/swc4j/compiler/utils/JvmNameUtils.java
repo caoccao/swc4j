@@ -143,6 +143,11 @@ public final class JvmNameUtils {
         return "\\" + name;
     }
 
+    /** Reserved storage for an optional instance property sharing a name with a static field. */
+    public static String getOptionalFieldName(String name) {
+        return getInternalName("optional ") + (name.isEmpty() ? "" : encode(name));
+    }
+
     /**
      * Get the name of the method that sets a property, e.g. {@code setName} for {@code name}.
      *

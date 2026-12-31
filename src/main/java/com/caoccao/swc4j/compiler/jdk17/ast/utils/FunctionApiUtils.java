@@ -154,11 +154,40 @@ public final class FunctionApiUtils {
         return receiver;
     }
 
+    /**
+     * Read an optional member once, before the arguments. A method retains its receiver so the
+     * selected overload handles the call. A getter's result takes the place of the receiver.
+     */
+    public static Object prepareOptionalMember(Object receiver, String name, Class<?> type) {
+        Object member = ObjectApiUtils.getMember(receiver, name);
+        if (member == null) {
+            return null;
+        }
+        if (member instanceof MethodValue method && method.object() == ObjectApiUtils.unwrap(receiver)
+                && name.equals(method.name())) {
+            return receiver;
+        }
+        return MemberApiUtils.adapt(member, type);
+    }
+
     /** Forward omitted trailing arguments from a generated interface overload. */
     public static void omitTrailingArguments(Object function, int start, int end) {
         BitSet arguments = new BitSet();
         arguments.set(start, end);
         omitArguments(function, arguments);
+    }
+
+    /** Merge positions past the actual rest length with explicit omissions from the caller. */
+    public static void omitMissingArguments(Object function, Object rest, int start, int end) {
+        int count = start + (rest == null ? 0 : Array.getLength(rest));
+        if (count < end) {
+            BitSet omitted = takeOmittedArguments(function);
+            if (omitted == null) {
+                omitted = new BitSet();
+            }
+            omitted.set(count, end);
+            omitArguments(function, omitted);
+        }
     }
 
     /**

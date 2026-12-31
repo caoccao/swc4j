@@ -203,15 +203,16 @@ final class AccessorNameResolver {
             throws Swc4jByteCodeCompilerException {
         String jvmName = JvmNameUtils.encode(name);
         Group group = getGroup(typeInfo);
-        boolean isAccessor = group.interfaces.stream().flatMap(interfaceInfo ->
-                interfaceInfo.getProperties().entrySet().stream()).anyMatch(entry -> {
+        boolean isAccessor = group.interfaces.stream().anyMatch(interfaceInfo ->
+                interfaceInfo.getProperties().entrySet().stream().anyMatch(entry -> {
             PropertyInfo property = entry.getValue();
             boolean getter = property.getter() != null && property.getter().methodName().equals(jvmName)
                     && (pats.isEmpty() || compiler.getTypeResolver().isOmittable(pats, 0));
             boolean setter = property.setter() != null && property.setter().methodName().equals(jvmName)
                     && (pats.size() == 1 || pats.size() > 1 && compiler.getTypeResolver().isOmittable(pats, 1));
-            return group.members.contains(entry.getKey()) && (getter || setter);
-        });
+            return (getter || setter) && (group.members.contains(entry.getKey())
+                    || interfaceInfo.isOptionalMethod(getter ? property.getter() : property.setter()));
+        }));
         return isAccessor || isFinalMethod(compiler, jvmName, pats)
                 ? JvmNameUtils.getInternalName("method " + jvmName) : jvmName;
     }

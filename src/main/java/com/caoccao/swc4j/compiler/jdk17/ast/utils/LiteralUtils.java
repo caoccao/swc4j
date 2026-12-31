@@ -49,8 +49,8 @@ import com.caoccao.swc4j.compiler.utils.JsNumberUtils;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
-import java.math.BigInteger;
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -183,10 +183,10 @@ public final class LiteralUtils {
                 return NULL_CONSTANT;
             }
             if (expr instanceof Swc4jAstTsAsExpr cast) {
-                return getConstantValue(compiler, cast.getExpr(), values);
+                return castConstant(compiler, expr, cast.getExpr(), values);
             }
             if (expr instanceof Swc4jAstTsTypeAssertion cast) {
-                return getConstantValue(compiler, cast.getExpr(), values);
+                return castConstant(compiler, expr, cast.getExpr(), values);
             }
             if (expr instanceof Swc4jAstTsSatisfiesExpr satisfies) {
                 return getConstantValue(compiler, satisfies.getExpr(), values);
@@ -198,21 +198,24 @@ public final class LiteralUtils {
             }
             if (expr instanceof Swc4jAstUnaryExpr unary) {
                 Object operand = TypeGuardUtils.getValue(compiler, getConstantValue(compiler, unary.getArg(), values));
-                if (operand instanceof Boolean flag && unary.getOp() == Swc4jAstUnaryOp.Bang) {
-                    return !flag;
+                if (operand != null && unary.getOp() == Swc4jAstUnaryOp.Bang) {
+                    return operand == NULL_CONSTANT || !TruthinessApiUtils.isTruthy(operand);
                 }
                 if (operand instanceof BigInteger integer) {
                     return switch (unary.getOp()) {
+                        case Plus -> integer;
                         case Minus -> integer.negate();
                         case Tilde -> integer.not();
                         default -> null;
                     };
                 }
                 if (operand instanceof BigDecimal number) {
+                    String type = primitiveType(compiler, unary);
                     return switch (unary.getOp()) {
                         case Plus -> number;
-                        case Minus -> number.negate();
-                        case Tilde -> BigDecimal.valueOf(~number.intValue()).stripTrailingZeros();
+                        case Minus -> convertNumber(number.negate(), type, false);
+                        case Tilde -> BigDecimal.valueOf(ConstantJavaType.ABBR_LONG.equals(type)
+                                ? ~number.longValue() : ~NumberApiUtils.toInt32(number.doubleValue())).stripTrailingZeros();
                         default -> null;
                     };
                 }
@@ -227,7 +230,7 @@ public final class LiteralUtils {
                         if (item == null) {
                             return null;
                         }
-                        text.append(constantText(TypeGuardUtils.getValue(compiler, item)));
+                        text.append(constantText(compiler, template.getExprs().get(i), TypeGuardUtils.getValue(compiler, item)));
                     }
                 }
                 return text.toString();
@@ -238,7 +241,21 @@ public final class LiteralUtils {
             var context = compiler.getMemory().getCompilationContext();
             if (context.getInferredType(ident.getSym(), null) != null) {
                 var init = context.getVariableDetails(ident.getSym()).constantExpr();
-                return init == null ? null : getConstantValue(compiler, init, values);
+                if (init == null) {
+                    return null;
+                }
+                var table = context.getLocalVariableTable();
+                var current = table.getScopes();
+                var declaration = current.atDeclaration(ident.getSym());
+                if (current == declaration) {
+                    return getConstantValue(compiler, init, values);
+                }
+                table.setScopes(declaration);
+                try {
+                    return getConstantValue(compiler, init, values);
+                } finally {
+                    table.setScopes(current);
+                }
             }
             field = compiler.getTypeResolver().findModuleVariable(ident.getSym());
         } else if (expr instanceof Swc4jAstMemberExpr member) {
@@ -255,7 +272,18 @@ public final class LiteralUtils {
             return null;
         }
         if (field.fieldInfo().initializer().isPresent()) {
-            return getConstantValue(compiler, field.fieldInfo().initializer().get(), values);
+            // Static initializers see the declaring namespace and no locals of the caller.
+            var memory = compiler.getMemory();
+            String owner = field.owner();
+            int separator = owner.lastIndexOf('/');
+            memory.getScopedPackage().enterPackage(separator < 0 ? "" : owner.substring(0, separator).replace('/', '.'));
+            memory.pushCompilationContext(true);
+            try {
+                return getConstantValue(compiler, field.fieldInfo().initializer().get(), values);
+            } finally {
+                memory.popCompilationContext();
+                memory.getScopedPackage().exitScope();
+            }
         }
         Class<?> clazz = compiler.getMemory().getClassResolver().resolveOrNull(field.owner().replace('/', '.'));
         if (clazz != null) {
@@ -268,9 +296,50 @@ public final class LiteralUtils {
         return null;
     }
 
-    private static String constantText(Object value) {
-        return value == NULL_CONSTANT ? "null"
-                : value instanceof BigDecimal number ? JsNumberUtils.toString(number.doubleValue()) : value.toString();
+    private static String primitiveType(ByteCodeCompiler compiler, ISwc4jAstExpr expr)
+            throws Swc4jByteCodeCompilerException {
+        return TypeConversionUtils.getPrimitiveType(compiler.getTypeResolver().inferTypeFromExpr(expr));
+    }
+
+    private static Object castConstant(ByteCodeCompiler compiler, ISwc4jAstExpr cast, ISwc4jAstExpr operand,
+                                       Map<ISwc4jAstExpr, Object> values) throws Swc4jByteCodeCompilerException {
+        Object value = getConstantValue(compiler, operand, values);
+        return value instanceof BigDecimal number
+                ? convertNumber(number, primitiveType(compiler, cast), ArithmeticUtils.isFloatingPoint(primitiveType(compiler, operand)))
+                : value;
+    }
+
+    /** Apply the same narrowing, wrapping and rounding as the primitive JVM instructions. */
+    private static BigDecimal convertNumber(BigDecimal number, String type, boolean fromFloatingPoint) {
+        if (type == null) {
+            return number;
+        }
+        if (ArithmeticUtils.isFloatingPoint(type)) {
+            double value = ConstantJavaType.ABBR_FLOAT.equals(type) ? number.floatValue() : number.doubleValue();
+            return Double.isFinite(value) ? BigDecimal.valueOf(value).stripTrailingZeros() : null;
+        }
+        int value = fromFloatingPoint ? (int) number.doubleValue() : number.intValue();
+        return switch (type) {
+            case ConstantJavaType.ABBR_BYTE -> BigDecimal.valueOf((byte) value);
+            case ConstantJavaType.ABBR_SHORT -> BigDecimal.valueOf((short) value);
+            case ConstantJavaType.ABBR_CHARACTER -> BigDecimal.valueOf((char) value);
+            case ConstantJavaType.ABBR_INTEGER -> BigDecimal.valueOf(value);
+            case ConstantJavaType.ABBR_LONG -> BigDecimal.valueOf(fromFloatingPoint ? (long) number.doubleValue() : number.longValue());
+            default -> number;
+        };
+    }
+
+    private static String constantText(ByteCodeCompiler compiler, ISwc4jAstExpr expr, Object value)
+            throws Swc4jByteCodeCompilerException {
+        if (value instanceof BigDecimal number) {
+            String type = primitiveType(compiler, expr);
+            if (ConstantJavaType.ABBR_LONG.equals(type)) {
+                return Long.toString(number.longValue());
+            }
+            return ConstantJavaType.ABBR_FLOAT.equals(type)
+                    ? JsNumberUtils.toString(number.floatValue()) : JsNumberUtils.toString(number.doubleValue());
+        }
+        return value == NULL_CONSTANT ? "null" : value.toString();
     }
 
     private static Object foldBinary(ByteCodeCompiler compiler, Swc4jAstBinExpr binary, Object left, Object right)
@@ -279,9 +348,18 @@ public final class LiteralUtils {
             return null;
         }
         if (binary.getOp() == Swc4jAstBinaryOp.Add && (left instanceof String || right instanceof String)) {
-            return constantText(left) + constantText(right);
+            return constantText(compiler, binary.getLeft(), left) + constantText(compiler, binary.getRight(), right);
         }
-        if (left instanceof BigInteger a && right instanceof BigInteger b) {
+        if (left instanceof BigInteger || right instanceof BigInteger) {
+            if (left instanceof BigDecimal number && !ArithmeticUtils.isFloatingPoint(primitiveType(compiler, binary.getLeft()))) {
+                left = number.toBigInteger();
+            }
+            if (right instanceof BigDecimal number && !ArithmeticUtils.isFloatingPoint(primitiveType(compiler, binary.getRight()))) {
+                right = number.toBigInteger();
+            }
+            if (!(left instanceof BigInteger a && right instanceof BigInteger b)) {
+                return null;
+            }
             return switch (binary.getOp()) {
                 case Add -> a.add(b);
                 case Sub -> a.subtract(b);
@@ -289,20 +367,36 @@ public final class LiteralUtils {
                 case BitAnd -> a.and(b);
                 case BitOr -> a.or(b);
                 case BitXor -> a.xor(b);
+                case LShift -> NumberApiUtils.shiftLeft(a, b);
+                case RShift -> NumberApiUtils.shiftRight(a, b);
                 default -> null;
             };
         }
         if (!(left instanceof BigDecimal a && right instanceof BigDecimal b)) {
             return null;
         }
-        String type = TypeConversionUtils.getPrimitiveType(compiler.getTypeResolver().inferTypeFromExpr(binary));
+        String type = primitiveType(compiler, binary);
         if (ArithmeticUtils.isFloatingPoint(type)) {
+            boolean single = ConstantJavaType.ABBR_FLOAT.equals(type);
+            double x = single ? a.floatValue() : a.doubleValue();
+            double y = single ? b.floatValue() : b.doubleValue();
+            int bits = NumberApiUtils.toInt32(x);
+            int distance = NumberApiUtils.toInt32(y);
             double result = switch (binary.getOp()) {
-                case Add -> a.doubleValue() + b.doubleValue();
-                case Sub -> a.doubleValue() - b.doubleValue();
-                case Mul -> a.doubleValue() * b.doubleValue();
+                case Add -> x + y;
+                case Sub -> x - y;
+                case Mul -> x * y;
+                case BitAnd -> bits & distance;
+                case BitOr -> bits | distance;
+                case BitXor -> bits ^ distance;
+                case LShift -> bits << distance;
+                case RShift -> bits >> distance;
+                case ZeroFillRShift -> Integer.toUnsignedLong(bits >>> distance);
                 default -> Double.NaN;
             };
+            if (single) {
+                result = (float) result;
+            }
             return Double.isFinite(result) ? BigDecimal.valueOf(result).stripTrailingZeros() : null;
         }
         boolean wide = ConstantJavaType.ABBR_LONG.equals(type);

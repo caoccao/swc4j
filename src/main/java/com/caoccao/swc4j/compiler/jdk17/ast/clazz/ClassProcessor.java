@@ -235,7 +235,9 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClassDecl> {
         context.setSharedDeclarations(BindingAnalyzer.findSharedDeclarations(pats, functionBody));
         CodeBuilder code = MethodGenerationUtils.createCodeBuilder(compiler, classWriter);
         LineNumberUtils.setLineNumber(compiler, code, constructor);
-        int[] slots = compiler.getVariableAnalyzer().analyzeParameters(pats, types, capturedVariables);
+        boolean shared = MethodGenerationUtils.needsSharedEntry(compiler, pats);
+        int[] masks = new int[shared ? DefaultMaskUtils.getMaskCount(pats.size()) : 0];
+        int[] slots = compiler.getVariableAnalyzer().analyzeParameters(pats, types, capturedVariables, masks, true);
         int callIndex = ConstructorUtils.findTopLevelCall(functionBody.getStmts());
         boolean isDelegating = callIndex >= 0
                 && ConstructorUtils.getCallee(functionBody.getStmts().get(callIndex)) instanceof Swc4jAstThisExpr;
@@ -255,7 +257,7 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClassDecl> {
             }
         }
         compiler.getVariableAnalyzer().analyzeVariableDeclarations(functionBody.getStmts());
-        MethodGenerationUtils.generateParameterNames(compiler, code, classWriter, pats, slots);
+        MethodGenerationUtils.initializeParameters(compiler, code, classWriter, pats, types, slots, masks, false);
         MethodGenerationUtils.generateHoistedVariables(compiler, code, classWriter);
         ReturnTypeInfo returnTypeInfo = getVoidTypeInfo(constructor);
         List<ISwc4jAstStmt> stmts = functionBody.getStmts();
@@ -287,6 +289,11 @@ public final class ClassProcessor extends BaseAstProcessor<Swc4jAstClassDecl> {
                 code, classWriter, stmts.subList(callIndex + 1, stmts.size()), returnTypeInfo);
         ConstructorUtils.checkInitialized(compiler, code, constructor);
         int accessFlags = MemberAccess.of(constructor.getAccessibility()).getAccessFlag();
+        if (shared) {
+            MethodGenerationUtils.finishSharedEntry(compiler, classWriter, code, pats, types, returnTypeInfo, accessFlags,
+                    ConstantJavaMethod.METHOD_INIT, declaredDescriptors, constructor, capturedVariables);
+            return;
+        }
         MethodGenerationUtils.addMethod(compiler, classWriter, code,
                 MethodGenerationUtils.getAccessFlags(accessFlags, pats), ConstantJavaMethod.METHOD_INIT,
                 getConstructorDescriptor(

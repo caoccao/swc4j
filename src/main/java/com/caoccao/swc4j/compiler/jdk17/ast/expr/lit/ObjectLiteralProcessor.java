@@ -139,7 +139,11 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         GenericTypeInfo.ElementType sourceType = compiler.getTypeResolver().inferElementType(spreadElement.getExpr());
         Set<String> names = new HashSet<>();
         for (JavaTypeInfo interfaceInfo : getInterfaceInfos(interfaceTypes)) {
-            for (String name : getMemberNames(interfaceInfo)) {
+            Set<String> spreadNames = getMemberNames(interfaceInfo);
+            if (compiler.getTypeResolver().hasMember(sourceType, "toString")) {
+                spreadNames.add("toString");
+            }
+            for (String name : spreadNames) {
                 Presence presence = getPresence(sourceType, name);
                 GenericTypeInfo.ElementType type = presence == Presence.ABSENT || !names.add(name)
                         ? null : getMemberType(spreadElement, interfaceTypes, name);
@@ -304,6 +308,13 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
         var cp = classWriter.getConstantPool();
         GenericTypeInfo targetTypeInfo = returnTypeInfo == null ? null : returnTypeInfo.genericTypeInfo();
         Map<String, GenericTypeInfo.ElementType> memberTypes = targetTypeInfo == null ? null : targetTypeInfo.getMembers();
+        if (memberTypes != null && targetTypeInfo.hasDeclaredMembers() && !assertedLiterals.contains(objectLit)
+                && !(objectLit.getParent() instanceof Swc4jAstSpreadElement)) {
+            String missing = LiteralTypeUtils.missingMember(compiler, objectLit, targetTypeInfo);
+            if (missing != null) {
+                throw new Swc4jByteCodeCompilerException(getSourceCode(), objectLit, "Missing required property " + missing);
+            }
+        }
         GenericTypeInfo genericTypeInfo = targetTypeInfo == null || !targetTypeInfo.isRecord() ? null : targetTypeInfo;
         String keyType = genericTypeInfo == null
                 ? ConstantJavaType.LJAVA_LANG_STRING : genericTypeInfo.getKeyType();
@@ -1096,6 +1107,17 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                         : ast instanceof Swc4jAstIdent id ? id : null;
                 if (value != null) {
                     return compiler.getTypeResolver().inferElementType(value);
+                }
+                if (ast instanceof Swc4jAstSpreadElement spread) {
+                    var source = compiler.getTypeResolver().inferElementType(spread.getExpr());
+                    var member = compiler.getTypeResolver().getMemberType(source, name);
+                    if (member != null && member.isKind(GenericTypeInfo.Kind.FUNCTION)) {
+                        return member;
+                    }
+                    int arity = methods.stream().mapToInt(method -> ScoreUtils.parseParameterDescriptors(
+                            method.methodInfo().descriptor()).size()).max().orElse(0);
+                    return toFunctionType(Collections.nCopies(arity, GenericTypeInfo.ElementType.OBJECT),
+                            GenericTypeInfo.ElementType.OBJECT);
                 }
             }
             if (methods.size() == 1) {

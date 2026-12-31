@@ -483,10 +483,24 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
         // The slots of the parameters are consecutive, so converted values and holders follow all of them
         int[] slots = slotTypes.stream().mapToInt(localVariableTable::allocateTemporary).toArray();
         localVariableTable.setParameters();
-        if (typeInfo.samInfo().isVarArgs() && params.size() >= slots.length
-                && (params.size() > slots.length || !(params.get(params.size() - 1) instanceof Swc4jAstRestPat))) {
-            slots = ForwardingUtils.unpackRest(code, classWriter, localVariableTable, slotTypes, slots, params.size(),
-                    params.get(params.size() - 1) instanceof Swc4jAstRestPat);
+        if (typeInfo.samInfo().isVarArgs() && !params.isEmpty()) {
+            int last = params.size() - 1;
+            boolean rest = params.get(last) instanceof Swc4jAstRestPat;
+            int fixed = rest ? last : params.size();
+            if (fixed >= slots.length && params.stream().anyMatch(this::isNullableDefault)) {
+                code.aload(0);
+                ForwardingUtils.generateRestOmissions(code, classWriter, slots, fixed);
+            }
+            if (rest) {
+                String source = TypeConversionUtils.getArrayElementType(slotTypes.get(slots.length - 1));
+                String target = TypeConversionUtils.getArrayElementType(typeInfo.paramTypes().get(last).type());
+                compiler.getFunctionTypeResolver().checkCallbackParameter(params.get(last),
+                        new GenericTypeInfo.ElementType(source, null), new GenericTypeInfo.ElementType(target, null));
+                slots = ForwardingUtils.forwardRest(compiler, code, classWriter, params.get(last),
+                        localVariableTable, slotTypes, slots, fixed, typeInfo.paramTypes().get(last).type());
+            } else if (fixed >= slots.length) {
+                slots = ForwardingUtils.unpackRest(code, classWriter, localVariableTable, slotTypes, slots, fixed);
+            }
         }
         int[] variableSlots = slots.clone();
         for (int i = 0; i < params.size(); i++) {

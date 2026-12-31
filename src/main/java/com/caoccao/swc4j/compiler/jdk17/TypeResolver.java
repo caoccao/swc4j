@@ -580,11 +580,11 @@ public final class TypeResolver {
      */
     public GenericTypeInfo.ElementType extractParameterElementType(ISwc4jAstPat pat)
             throws Swc4jByteCodeCompilerException {
+        GenericTypeInfo.ElementType cached = compiler.getMemory().getDefaultTypes().get(pat);
+        if (cached != null) {
+            return cached;
+        }
         if (pat instanceof Swc4jAstAssignPat assignPat && getTypeAnn(assignPat.getLeft()).isEmpty()) {
-            GenericTypeInfo.ElementType cached = compiler.getMemory().getDefaultTypes().get(pat);
-            if (cached != null) {
-                return cached;
-            }
             GenericTypeInfo.ElementType type = inferDeclaredType(pat, Optional.of(assignPat.getRight()), false);
             compiler.getMemory().getDefaultTypes().put(pat, type);
             return type;
@@ -625,6 +625,10 @@ public final class TypeResolver {
      * @throws Swc4jByteCodeCompilerException if type extraction fails
      */
     public String extractParameterType(ISwc4jAstPat pat) throws Swc4jByteCodeCompilerException {
+        var cached = compiler.getMemory().getDefaultTypes().get(pat);
+        if (cached != null) {
+            return cached.type();
+        }
         if (pat instanceof Swc4jAstAssignPat assignPat) {
             return getTypeAnn(assignPat.getLeft()).isEmpty() ? extractParameterElementType(pat).type()
                     : extractParameterType(assignPat.getLeft());
@@ -837,12 +841,18 @@ public final class TypeResolver {
             if (first.getParameterTypes().subList(0, second.getParameterTypes().size()).equals(second.getParameterTypes())) {
                 GenericTypeInfo.ElementType result = getCommonType(first.getReturnType(), second.getReturnType());
                 try {
+                    int required = Math.max(first.getRequiredParameterCount(), second.getRequiredParameterCount());
+                    var sam = compiler.getMemory().getScopedFunctionalInterfaceRegistry().getSamMethodInfo(
+                            TypeConversionUtils.descriptorToInternalName(type1.type()));
+                    List<String> slots = new ArrayList<>();
+                    for (int i = 0; i < first.getParameterTypes().size(); i++) {
+                        var parameter = first.getParameterTypes().get(i);
+                        slots.add(required >= 0 && i >= required ? parameter.getBoxedType() : parameter.type());
+                    }
                     String descriptor = compiler.getFunctionTypeResolver().getInterfaceDescriptor(
-                            first.getParameterTypes().stream().map(GenericTypeInfo.ElementType::type).toList(),
-                            result.type(), false);
+                            slots, result.type(), sam != null && sam.isVarArgs());
                     return new GenericTypeInfo.ElementType(descriptor,
-                            GenericTypeInfo.ofFunction(first.getParameterTypes(), result).withRequiredParameterCount(
-                                    Math.max(first.getRequiredParameterCount(), second.getRequiredParameterCount())));
+                            GenericTypeInfo.ofFunction(first.getParameterTypes(), result).withRequiredParameterCount(required));
                 } catch (Swc4jByteCodeCompilerException e) {
                     throw TypeResolver.<RuntimeException>throwUnchecked(e);
                 }
@@ -929,7 +939,9 @@ public final class TypeResolver {
         Set<?> names = indexType.genericTypeInfo() == null ? null : indexType.genericTypeInfo().getLiterals();
         GenericTypeInfo.ElementType elementType = null;
         for (Object name : names == null ? Set.of() : names) {
-            GenericTypeInfo.ElementType memberType = getMemberType(objectType, String.valueOf(name));
+            String key = name instanceof BigDecimal number ? number.stripTrailingZeros().toPlainString() : String.valueOf(name);
+            GenericTypeInfo.ElementType memberType = objectType.isKind(GenericTypeInfo.Kind.TUPLE) && key.matches("0|[1-9][0-9]{0,8}")
+                    ? objectType.genericTypeInfo().getElementType(Integer.parseInt(key)) : getMemberType(objectType, key);
             if (memberType == null) {
                 return GenericTypeInfo.ElementType.OBJECT;
             }
@@ -959,7 +971,14 @@ public final class TypeResolver {
         // All values except for null and undefined belong to the type {}
         boolean isNonNullable = !otherTypes.isEmpty() && objectTypes.stream().allMatch(tsType ->
                 tsType instanceof Swc4jAstTsTypeLit typeLit && typeLit.getMembers().isEmpty());
-        return isBranded || isNonNullable ? otherTypes : intersectionType.getTypes();
+        // A record supplies fallback keys. Resolve named members and the primary JVM descriptor first.
+        List<ISwc4jAstTsType> result = new ArrayList<>();
+        List<ISwc4jAstTsType> records = new ArrayList<>();
+        for (var part : isBranded || isNonNullable ? otherTypes : intersectionType.getTypes()) {
+            (toElementType(part).isKind(GenericTypeInfo.Kind.RECORD) ? records : result).add(part);
+        }
+        result.addAll(records);
+        return result;
     }
 
     /**
@@ -993,11 +1012,15 @@ public final class TypeResolver {
             typeInfo.getProperties().forEach((name, propertyInfo) -> {
                 if (typeInfo.isOptionalMethod(propertyInfo.getter())) {
                     names.add(name);
+                } else {
+                    names.remove(name);
                 }
             });
             typeInfo.getMethods().forEach((name, methodInfos) -> {
-                if (methodInfos.stream().anyMatch(typeInfo::isOptionalMethod)) {
+                if (methodInfos.stream().filter(method -> !method.isDefaultOverload()).allMatch(typeInfo::isOptionalMethod)) {
                     names.add(name);
+                } else {
+                    names.remove(name);
                 }
             });
         }
@@ -1841,6 +1864,9 @@ public final class TypeResolver {
                     || elementTypes.stream().anyMatch(type -> type.genericTypeInfo() != null
                     && type.genericTypeInfo().isNullable());
             GenericTypeInfo info = isNullable ? toNullableInfo(elementType) : elementType.genericTypeInfo();
+            if (isNullable && info == null && ConstantJavaType.LJAVA_LANG_STRING.equals(elementType.type())) {
+                info = GenericTypeInfo.ofClass(List.of()).asNullable();
+            }
             if (isNullable && !isNullable(unionType)) {
                 return (info == null ? GenericTypeInfo.ofClass(List.of()) : info).withUndefined();
             }
@@ -2243,6 +2269,10 @@ public final class TypeResolver {
         if (owner.genericTypeInfo() != null && owner.genericTypeInfo().getVariable() != null) {
             return null;
         }
+        if (owner.isKind(GenericTypeInfo.Kind.TUPLE) || owner.isKind(GenericTypeInfo.Kind.ARRAY)
+                || owner.isKind(GenericTypeInfo.Kind.RECORD)) {
+            return null;
+        }
         Set<Object> keys = new HashSet<>(getMemberTypes(owner, true).keySet());
         if (TypeConversionUtils.isObjectDescriptor(owner.type())) {
             String name = TypeConversionUtils.descriptorToInternalName(owner.type());
@@ -2559,13 +2589,21 @@ public final class TypeResolver {
     private GenericTypeInfo.ElementType getIndexedAccessType(Swc4jAstTsIndexedAccessType indexedAccessType)
             throws Swc4jByteCodeCompilerException {
         var alias = getObjectAlias(indexedAccessType.getObjType());
-        if (alias != null && indexedAccessType.getIndexType() instanceof Swc4jAstTsLitType literal
-                && literal.getLit() instanceof Swc4jAstStr name) {
-            var ref = (Swc4jAstTsTypeRef) indexedAccessType.getObjType();
-            var member = inTypeAlias(alias, ref.getTypeParams().orElse(null), () ->
-                    getTypeLiteralMembers((Swc4jAstTsTypeLit) alias.type(), name.getValue()).get(name.getValue()));
-            if (member != null) {
-                return member;
+        ISwc4jAstTsType keyType = indexedAccessType.getIndexType();
+        while (keyType instanceof Swc4jAstTsParenthesizedType paren) {
+            keyType = paren.getTypeAnn();
+        }
+        if (alias != null && keyType instanceof Swc4jAstTsLitType literal) {
+            String name = literal.getLit() instanceof Swc4jAstStr str ? str.getValue()
+                    : literal.getLit() instanceof Swc4jAstNumber number
+                    ? BigDecimal.valueOf(number.getValue()).stripTrailingZeros().toPlainString() : null;
+            if (name != null) {
+                var ref = (Swc4jAstTsTypeRef) indexedAccessType.getObjType();
+                var member = inTypeAlias(alias, ref.getTypeParams().orElse(null), () ->
+                        getTypeLiteralMembers((Swc4jAstTsTypeLit) alias.type(), name).get(name));
+                if (member != null) {
+                    return member;
+                }
             }
         }
         GenericTypeInfo.ElementType objectType = toElementType(indexedAccessType.getObjType());

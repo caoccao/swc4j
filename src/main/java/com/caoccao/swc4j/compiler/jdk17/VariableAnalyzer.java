@@ -29,6 +29,7 @@ import com.caoccao.swc4j.ast.interfaces.ISwc4jAstStmt;
 import com.caoccao.swc4j.ast.miscs.Swc4jAstCatchClause;
 import com.caoccao.swc4j.ast.pat.*;
 import com.caoccao.swc4j.ast.stmt.*;
+import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeQuery;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
@@ -157,9 +158,22 @@ public final class VariableAnalyzer {
             List<? extends ISwc4jAstPat> pats,
             List<GenericTypeInfo.ElementType> types,
             List<CapturedVariable> capturedVariables) throws Swc4jByteCodeCompilerException {
+        return analyzeParameters(pats, types, capturedVariables, new int[0], false);
+    }
+
+    /** Reserve omission masks before captures and local holders in a shared body entry. */
+    public int[] analyzeParameters(List<? extends ISwc4jAstPat> pats, List<GenericTypeInfo.ElementType> types,
+                                   List<CapturedVariable> capturedVariables, int[] masks, boolean constructor)
+            throws Swc4jByteCodeCompilerException {
         LocalVariableTable localVariableTable = getLocalVariableTable();
         // The slots of the parameters are consecutive, so the holders of shared parameters follow all of them
         int[] slots = types.stream().mapToInt(type -> localVariableTable.allocateTemporary(type.type())).toArray();
+        for (int i = 0; i < masks.length; i++) {
+            masks[i] = localVariableTable.allocateTemporary(ConstantJavaType.ABBR_INTEGER);
+        }
+        if (masks.length > 0 && constructor) {
+            localVariableTable.allocateTemporary(ConstantJavaType.LJAVA_LANG_VOID);
+        }
         MethodGenerationUtils.declareCapturedVariables(compiler, capturedVariables);
         localVariableTable.setParameters();
         for (int i = 0; i < slots.length; i++) {
@@ -642,8 +656,8 @@ public final class VariableAnalyzer {
             throws Swc4jByteCodeCompilerException {
         TypeResolver resolver = compiler.getTypeResolver();
         List<GenericTypeInfo.ElementType> types = new ArrayList<>();
-        boolean hasDefaults = pats.stream().anyMatch(pat -> pat instanceof Swc4jAstAssignPat assignPat
-                && resolver.getTypeAnn(assignPat.getLeft()).isEmpty());
+        boolean hasDefaults = pats.stream().anyMatch(pat -> pat instanceof Swc4jAstAssignPat
+                || hasParameterQuery(pat));
         CompilationContext outer = getContext();
         if (hasDefaults) {
             CompilationContext context = compiler.getMemory().pushCompilationContext(outer.isStaticContext());
@@ -656,6 +670,9 @@ public final class VariableAnalyzer {
             for (ISwc4jAstPat pat : pats) {
                 GenericTypeInfo.ElementType type = resolver.extractParameterElementType(pat);
                 types.add(type);
+                if (hasParameterQuery(pat)) {
+                    compiler.getMemory().getDefaultTypes().put(pat, type);
+                }
                 if (hasDefaults) {
                     analyzeParameter(pat, type, getLocalVariableTable().allocateTemporary(type.type()));
                     declareParameterNames(pat, type);
@@ -667,6 +684,12 @@ public final class VariableAnalyzer {
             }
         }
         return types;
+    }
+
+    private boolean hasParameterQuery(ISwc4jAstPat pat) {
+        return compiler.getTypeResolver().getTypeAnn(getParameterPattern(pat))
+                .map(annotation -> !annotation.find(Swc4jAstTsTypeQuery.class).isEmpty())
+                .orElse(false);
     }
 
     private GenericTypeInfo.ElementType inferVariableType(

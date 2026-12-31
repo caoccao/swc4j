@@ -18,6 +18,7 @@ package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.ast.clazz.Swc4jAstClassMethod;
 import com.caoccao.swc4j.ast.clazz.Swc4jAstFunction;
+import com.caoccao.swc4j.ast.enums.Swc4jAstAssignOp;
 import com.caoccao.swc4j.ast.enums.Swc4jAstBinaryOp;
 import com.caoccao.swc4j.ast.enums.Swc4jAstUnaryOp;
 import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
@@ -212,6 +213,9 @@ public final class TypeGuardUtils {
                             return outcome ? isPresent || ArithmeticUtils.isUnknown(compiler, unionType) : !isPresent
                                     || compiler.getTypeResolver().getOptionalMembers(unionType).contains(name);
                         }), types);
+                    } else if (outcome && type != null && type.isKind(GenericTypeInfo.Kind.OBJECT)
+                            && type.genericTypeInfo().getOptionalMembers().contains(name)) {
+                        add(compiler, binExpr.getRight(), withMember(type, name, null), types);
                     }
                 }
                 case EqEq, EqEqEq, NotEq, NotEqEq -> {
@@ -495,6 +499,20 @@ public final class TypeGuardUtils {
      * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
     public static boolean enterAfter(ByteCodeCompiler compiler, ISwc4jAstStmt stmt) throws Swc4jByteCodeCompilerException {
+        if (stmt instanceof Swc4jAstExprStmt expression && expression.getExpr() instanceof Swc4jAstAssignExpr assignment
+                && assignment.getOp() == Swc4jAstAssignOp.Assign
+                && assignment.getLeft() instanceof Swc4jAstMemberExpr member && member.getObj() instanceof Swc4jAstIdent id
+                && ValueLocation.getClassReference(compiler, id) == null) {
+            var object = compiler.getTypeResolver().inferElementType(id);
+            String key = ValueLocation.getConstantName(compiler, member);
+            if (key != null && object.isKind(GenericTypeInfo.Kind.OBJECT)
+                    && (object.genericTypeInfo().getOptionalMembers().contains(key)
+                    || !object.genericTypeInfo().hasDeclaredMembers() && !object.genericTypeInfo().getMembers().containsKey(key))) {
+                var updated = withMember(object, key, compiler.getTypeResolver().inferElementType(assignment.getRight()));
+                enter(compiler, types -> add(compiler, id, updated, types), path -> false);
+                return true;
+            }
+        }
         if (stmt instanceof Swc4jAstSwitchStmt switchStmt) {
             // The statements after the switch statement only run if no label has the value
             boolean isLeft = ControlFlowUtils.isLeftByAllClauses(compiler, switchStmt);
@@ -706,6 +724,8 @@ public final class TypeGuardUtils {
      */
     private static ISwc4jAst getAssignedTarget(ISwc4jAst ast) {
         ISwc4jAst target = ast instanceof Swc4jAstAssignExpr assignExpr ? assignExpr.getLeft()
+                : ast instanceof Swc4jAstUnaryExpr unary && unary.getOp() == Swc4jAstUnaryOp.Delete
+                && unary.getArg() instanceof Swc4jAstMemberExpr member ? member.getObj()
                 : ast instanceof Swc4jAstUpdateExpr updateExpr ? updateExpr.getArg()
                 : ast instanceof Swc4jAstForInStmt forInStmt ? forInStmt.getLeft()
                 : ast instanceof Swc4jAstForOfStmt forOfStmt ? forOfStmt.getLeft() : null;
@@ -1091,20 +1111,49 @@ public final class TypeGuardUtils {
         return types;
     }
 
+    /** A successful presence test or a direct assignment establishes that this member exists. */
+    private static GenericTypeInfo.ElementType withMember(
+            GenericTypeInfo.ElementType type, String key, GenericTypeInfo.ElementType value) {
+        var info = type.genericTypeInfo();
+        var members = new LinkedHashMap<>(info.getMembers());
+        if (value != null) {
+            members.putIfAbsent(key, value);
+        }
+        var optional = new HashSet<>(info.getOptionalMembers());
+        optional.remove(key);
+        var updated = GenericTypeInfo.ofObject(List.of(members, optional), () -> members, () -> optional);
+        return type.withTypeInfo(info.isReadonly() ? updated.asReadonly() : updated);
+    }
+
     /** Preserve members already known by a predicate or by the element type of a filtered list. */
     public static GenericTypeInfo.ElementType narrowObject(
             ByteCodeCompiler compiler, GenericTypeInfo.ElementType type, GenericTypeInfo.ElementType target) {
-        if (type == null || type.isKind(GenericTypeInfo.Kind.UNION)
-                || !target.isKind(GenericTypeInfo.Kind.OBJECT) && !target.isKind(GenericTypeInfo.Kind.INTERSECTION)) {
+        if (type == null || !target.isKind(GenericTypeInfo.Kind.OBJECT) && !target.isKind(GenericTypeInfo.Kind.INTERSECTION)
+                && !compiler.getObjectLiteralProcessor().isInstanceType(target.type())) {
             return target;
         }
-        var members = compiler.getTypeResolver().getMemberTypes(type, true);
+        if (!target.isKind(GenericTypeInfo.Kind.INTERSECTION) && compiler.getObjectLiteralProcessor().isInstanceType(target.type())
+                && ClassHierarchyUtils.isAssignable(compiler, type.type(), target.type())) {
+            return type;
+        }
+        var resolver = compiler.getTypeResolver();
+        var members = resolver.getMemberTypes(type, true);
+        if (type.isKind(GenericTypeInfo.Kind.UNION)) {
+            var alternatives = type.genericTypeInfo().getElementTypes();
+            members = new LinkedHashMap<>(resolver.getMemberTypes(alternatives.get(0), true));
+            for (var part : alternatives.subList(1, alternatives.size())) {
+                var other = resolver.getMemberTypes(part, true);
+                members.keySet().retainAll(other.keySet());
+                members.replaceAll((name, value) -> resolver.getCommonType(value, other.get(name)));
+            }
+        }
         if (members.isEmpty()) {
             return target;
         }
         var required = compiler.getTypeResolver().getMemberTypes(target, true);
-        if (required.entrySet().stream().allMatch(entry -> {
-            var actual = members.get(entry.getKey());
+        var known = members;
+        if (!type.isKind(GenericTypeInfo.Kind.UNION) && !required.isEmpty() && required.entrySet().stream().allMatch(entry -> {
+            var actual = known.get(entry.getKey());
             return actual != null && actual.getBoxedType().equals(entry.getValue().getBoxedType())
                     && Objects.equals(actual.genericTypeInfo(), entry.getValue().genericTypeInfo());
         })) {
@@ -1112,7 +1161,9 @@ public final class TypeGuardUtils {
         }
         var combined = new LinkedHashMap<>(members);
         combined.putAll(required);
-        return GenericTypeInfo.ElementType.OBJECT.withTypeInfo(GenericTypeInfo.ofObject(combined, () -> combined));
+        var info = GenericTypeInfo.ofObject(combined, () -> combined);
+        return GenericTypeInfo.ElementType.OBJECT.withTypeInfo(type.genericTypeInfo() != null
+                && type.genericTypeInfo().isReadonly() ? info.asReadonly() : info);
     }
 
     private static GenericTypeInfo.ElementType narrowToClass(
@@ -1129,7 +1180,8 @@ public final class TypeGuardUtils {
             return !isUnion ? null : select(compiler, type,
                     unionType -> !ClassHierarchyUtils.isAssignable(compiler, unionType.getBoxedType(), targetDescriptor));
         }
-        if (targetType.isKind(GenericTypeInfo.Kind.INTERSECTION) || targetType.isKind(GenericTypeInfo.Kind.OBJECT)) {
+        if (targetType.isKind(GenericTypeInfo.Kind.INTERSECTION) || targetType.isKind(GenericTypeInfo.Kind.OBJECT)
+                || !isUnion && compiler.getObjectLiteralProcessor().isInstanceType(targetDescriptor)) {
             return narrowObject(compiler, type, targetType);
         }
         if (ClassHierarchyUtils.isAssignable(compiler, type.type(), targetDescriptor)) {

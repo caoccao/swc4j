@@ -120,6 +120,17 @@ public final class UnaryExpressionProcessor extends BaseAstProcessor<Swc4jAstUna
                     ? TypeConversionUtils.descriptorToInternalName(objType) : null;
             boolean isIndexed = owner != null && (compiler.getMemberResolver().findIndexTypeInfo(owner) != null
                     || compiler.getMemberResolver().findProperty(owner, JavaTypeInfo.INDEX_PROPERTY) != null);
+            if (elementType.isKind(GenericTypeInfo.Kind.INTERSECTION)
+                    && elementType.genericTypeInfo().getElementTypes().stream().anyMatch(part -> part.isKind(GenericTypeInfo.Kind.RECORD))) {
+                isIndexed = true;
+                for (var part : elementType.genericTypeInfo().getElementTypes()) {
+                    if (name != null && !part.isKind(GenericTypeInfo.Kind.RECORD)
+                            && compiler.getTypeResolver().hasMember(part, name)
+                            && !compiler.getTypeResolver().getOptionalMembers(part).contains(name)) {
+                        throw new Swc4jByteCodeCompilerException(getSourceCode(), unaryExpr, "Cannot delete required property " + name);
+                    }
+                }
+            }
             if (isIndexed && name != null && compiler.getMemberResolver().findProperty(owner, name) != null
                     && !compiler.getTypeResolver().getOptionalMembers(elementType).contains(name)) {
                 throw new Swc4jByteCodeCompilerException(getSourceCode(), unaryExpr, "Cannot delete required property " + name);

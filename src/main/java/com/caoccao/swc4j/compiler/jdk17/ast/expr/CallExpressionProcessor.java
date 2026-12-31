@@ -204,7 +204,7 @@ public final class CallExpressionProcessor extends BaseAstProcessor<Swc4jAstCall
             Optional<Swc4jAstTsTypeParamInstantiation> typeArgs,
             ReturnTypeInfo returnTypeInfo) throws Swc4jByteCodeCompilerException {
         if (callee instanceof Swc4jAstMemberExpr memberExpr) {
-            memberProcessor.generate(code, classWriter, ast, memberExpr, args, typeArgs, returnTypeInfo, false);
+            memberProcessor.generate(code, classWriter, ast, memberExpr, args, typeArgs, returnTypeInfo, false, null);
             return;
         }
         List<Argument> arguments = CallUtils.inferArguments(compiler, args, "function calls");

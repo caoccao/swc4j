@@ -546,6 +546,28 @@ public final class InterfaceAdapterResolver {
                 || ValueConversionUtils.isArrayConversion(compiler, type.type(), memberType);
     }
 
+    /** Compare parameter shapes in the caller's direction and results in the implementation's direction. */
+    public boolean fitsNestedContract(String receiver, String owner, MethodInfo contract, MethodInfo candidate) {
+        var substitutions = receiver == null ? Map.<Object, GenericTypeInfo.ElementType>of()
+                : compiler.getMemberResolver().getTypeArguments(
+                new GenericTypeInfo.ElementType("L" + receiver + ";", null), owner);
+        var expected = ScoreUtils.parseParameterDescriptors(contract.descriptor());
+        var actual = ScoreUtils.parseParameterDescriptors(candidate.descriptor());
+        for (int i = 0; i < Math.min(expected.size(), actual.size()); i++) {
+            var source = new GenericTypeInfo.ElementType(expected.get(i), contract.signature().getParameterTypeInfo(i))
+                    .substitute(substitutions);
+            var target = new GenericTypeInfo.ElementType(actual.get(i), candidate.signature().getParameterTypeInfo(i));
+            if (source.genericTypeInfo() != null && target.genericTypeInfo() != null
+                    && (narrowsNumber(source, target) || !LiteralTypeUtils.isFittingType(compiler, source, target))) {
+                return false;
+            }
+        }
+        var result = contract.getReturnElementType().substitute(substitutions);
+        var value = candidate.getReturnElementType();
+        return value.genericTypeInfo() == null || result.genericTypeInfo() == null
+                || LiteralTypeUtils.isFittingType(compiler, value, result);
+    }
+
     /** Check Java type variables against the inherited arguments before adapting the erased method. */
     public boolean fitsJavaContract(String receiver, String owner, MethodInfo contract, MethodInfo candidate)
             throws Swc4jByteCodeCompilerException {
@@ -583,7 +605,7 @@ public final class InterfaceAdapterResolver {
     private boolean narrowsNumber(GenericTypeInfo.ElementType from, GenericTypeInfo.ElementType to,
                                   Set<List<GenericTypeInfo.ElementType>> seen) {
         if (from == null || to == null || from.type() == null || to.type() == null
-                || from.equals(to) || !seen.add(List.of(from, to))) {
+                || from.equals(to) || GenericTypeInfo.repeatsObjects(from, to, seen) || !seen.add(List.of(from, to))) {
             return false;
         }
         var source = from.genericTypeInfo();
@@ -608,7 +630,7 @@ public final class InterfaceAdapterResolver {
             }
             if (source.getMembers() != null && target.getMembers() != null) {
                 for (var entry : target.getMembers().entrySet()) {
-                    if (narrowsNumber(source.getMembers().get(entry.getKey()), entry.getValue(), seen)) {
+                    if (narrowsNumber(source.getMembers().get(entry.getKey()), entry.getValue(), new HashSet<>(seen))) {
                         return true;
                     }
                 }
@@ -637,7 +659,7 @@ public final class InterfaceAdapterResolver {
         }
         List<String> paramTypes = ScoreUtils.parseParameterDescriptors(methodInfo.descriptor());
         List<String> candidateTypes = ScoreUtils.parseParameterDescriptors(candidate.descriptor());
-        if (narrowsParameters(methodInfo, candidate)) {
+        if (narrowsParameters(methodInfo, candidate) || !fitsNestedContract(null, null, methodInfo, candidate)) {
             return false;
         }
         if (ForwardingUtils.isForwardable(compiler, paramTypes, methodInfo.returnType(), candidate)) {

@@ -35,6 +35,22 @@ public final class ObjectApiUtils {
      */
     private static final long MAX_INDEX = 4294967294L;
 
+    /** Create the ordered storage of a generated object with an index signature. */
+    public static Map<Object, Object> indexedMembers(IndexedValue owner) {
+        return new IndexedRecord(owner);
+    }
+
+    /** Expose the backing map of an intersection while retaining its named properties. */
+    public static LinkedHashMap<?, ?> asRecord(Object value) {
+        Object object = unwrap(value);
+        return (LinkedHashMap<?, ?>) (object instanceof IndexedValue indexed ? indexed.swc4j$getIndexedMembers() : object);
+    }
+
+    /** Check an integer store through an erased or wider property before changing its field. */
+    public static Object checkedWrite(Object value, String name, Class<?> type) {
+        return MemberApiUtils.convertChecked(name, value, type);
+    }
+
     /**
      * Widen an integer in a pattern with a floating-point default, leaving other dynamic values intact.
      *
@@ -734,9 +750,21 @@ public final class ObjectApiUtils {
             return toText(object, ",", outerLists);
         }
         if (object != null && (object.getClass() == LinkedHashMap.class || object instanceof NumericRecord)) {
-            Object method = ((Map<?, ?>) object).get("toString");
-            return FunctionApiUtils.isFunction(method)
-                    ? String.valueOf(FunctionApiUtils.call(method, new Object[0])) : "[object Object]";
+            Map<?, ?> members = (Map<?, ?>) object;
+            if (!members.containsKey("toString")) {
+                return "[object Object]";
+            }
+            for (String name : List.of("toString", "valueOf")) {
+                Object method = members.get(name);
+                if (FunctionApiUtils.isFunction(method)) {
+                    Object result = FunctionApiUtils.call(method, new Object[0]);
+                    if (result == null || result instanceof String || result instanceof Number
+                            || result instanceof Boolean || result instanceof Character || result instanceof EnumValue) {
+                        return toText(result, outerLists);
+                    }
+                }
+            }
+            throw FunctionApiUtils.getTypeError("Cannot convert object to primitive value");
         }
         return String.valueOf(object);
     }
@@ -811,5 +839,40 @@ public final class ObjectApiUtils {
      */
     public static Object unwrap(Object value) {
         return value instanceof AdaptedValue adaptedValue ? adaptedValue.swc4j$getAdaptedValue() : value;
+    }
+
+    /**
+     * The record view uses the same storage as bracket access on the object. Declared names occupy
+     * positions in the map, but the object itself owns their values.
+     */
+    private static final class IndexedRecord extends LinkedHashMap<Object, Object> implements AdaptedValue {
+        private final IndexedValue owner;
+
+        private IndexedRecord(IndexedValue owner) {
+            this.owner = owner;
+        }
+
+        @Override
+        public Object get(Object key) {
+            String name = toText(key);
+            var property = MemberApiUtils.getProperty(owner, name);
+            return property.isPresent() ? property.get()[0] : super.get(name);
+        }
+
+        @Override
+        public Object put(Object key, Object value) {
+            String name = toText(key);
+            if (!MemberApiUtils.isDeclared(owner, name)) {
+                return super.put(name, value);
+            }
+            Object previous = get(name);
+            setMember(owner, name, value);
+            return previous;
+        }
+
+        @Override
+        public Object swc4j$getAdaptedValue() {
+            return owner;
+        }
     }
 }

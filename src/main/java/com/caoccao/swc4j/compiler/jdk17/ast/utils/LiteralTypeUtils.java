@@ -44,6 +44,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -451,6 +452,29 @@ public final class LiteralTypeUtils {
                 ? isFitting(compiler, element.expr, type) : isFittingType(compiler, element.type, type);
     }
 
+    /** Check required keys independently of the contextual conversions for the provided values. */
+    public static String missingMember(ByteCodeCompiler compiler, Swc4jAstObjectLit literal, GenericTypeInfo info)
+            throws Swc4jByteCodeCompilerException {
+        var shape = getShape(compiler, literal);
+        if (!shape.hasUnknownMembers) {
+            for (var entry : info.getMembers().entrySet()) {
+                String name = entry.getKey();
+                if (!shape.members.containsKey(name) && !info.getOptionalMembers().contains(name)
+                        && !inheritedText(name, entry.getValue())) {
+                    return name;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Whether the inherited method on every object satisfies this signature. */
+    public static boolean inheritedText(String name, GenericTypeInfo.ElementType type) {
+        return "toString".equals(name) && type.isKind(GenericTypeInfo.Kind.FUNCTION)
+                && type.genericTypeInfo().getParameterTypes().isEmpty()
+                && ConstantJavaType.LJAVA_LANG_STRING.equals(type.genericTypeInfo().getReturnType().type());
+    }
+
     private static boolean isFittingObject(
             ByteCodeCompiler compiler, Swc4jAstObjectLit objectLit, GenericTypeInfo.ElementType type)
             throws Swc4jByteCodeCompilerException {
@@ -469,6 +493,10 @@ public final class LiteralTypeUtils {
             if (memberType != null && !isFittingElement(compiler, entry.getValue(), memberType)) {
                 return false;
             }
+        }
+        if (members != null && !members.isEmpty() && !shape.hasUnknownMembers && !shape.members.isEmpty()
+                && Collections.disjoint(shape.members.keySet(), members.keySet())) {
+            return false;
         }
         return shape.hasUnknownMembers || members == null || members.keySet().stream().allMatch(name ->
                 shape.members.containsKey(name) || typeInfo.getOptionalMembers().contains(name));
@@ -492,6 +520,15 @@ public final class LiteralTypeUtils {
             GenericTypeInfo.ElementType type,
             GenericTypeInfo.ElementType targetType,
             Set<List<GenericTypeInfo.ElementType>> comparedTypes) {
+        if (type.isKind(GenericTypeInfo.Kind.ARRAY) && targetType.isKind(GenericTypeInfo.Kind.TUPLE)
+                && (targetType.genericTypeInfo().getRequiredParameterCount() > 0 || !targetType.genericTypeInfo().hasRest())) {
+            return false;
+        }
+        if (type.genericTypeInfo() != null && targetType.genericTypeInfo() != null
+                && type.genericTypeInfo().getLiterals() != null && targetType.genericTypeInfo().getLiterals() != null
+                && !targetType.genericTypeInfo().getLiterals().containsAll(type.genericTypeInfo().getLiterals())) {
+            return false;
+        }
         if (type.isKind(GenericTypeInfo.Kind.TUPLE) && targetType.isKind(GenericTypeInfo.Kind.TUPLE)) {
             var source = type.genericTypeInfo();
             var target = targetType.genericTypeInfo();
@@ -515,6 +552,9 @@ public final class LiteralTypeUtils {
                 }
             }
             return true;
+        }
+        if (GenericTypeInfo.repeatsObjects(type, targetType, comparedTypes)) {
+            return GenericTypeInfo.sameArguments(type, targetType);
         }
         if (type.type() == null || type.equals(targetType) || !comparedTypes.add(List.of(type, targetType))) {
             return true;
@@ -561,19 +601,37 @@ public final class LiteralTypeUtils {
                 available.put("name", text);
                 available.put("message", text);
             }
-            return (targetMembers.isEmpty() || !Collections.disjoint(available.keySet(), targetMembers.keySet()))
-                    && targetMembers.entrySet().stream().allMatch(entry -> available.containsKey(entry.getKey())
-                    ? isFittingType(compiler, available.get(entry.getKey()), entry.getValue(), comparedTypes)
-                    : targetTypeInfo.getOptionalMembers().contains(entry.getKey()));
+            if (!available.isEmpty() && !targetMembers.isEmpty() && Collections.disjoint(available.keySet(), targetMembers.keySet())
+                    && targetMembers.entrySet().stream().noneMatch(entry -> inheritedText(entry.getKey(), entry.getValue()))) {
+                return false;
+            }
+            var optional = compiler.getTypeResolver().getOptionalMembers(type);
+            return targetMembers.entrySet().stream().allMatch(entry -> {
+                String name = entry.getKey();
+                boolean required = !targetTypeInfo.getOptionalMembers().contains(name);
+                if (!available.containsKey(name)) {
+                    return !required || inheritedText(name, entry.getValue());
+                }
+                return (!required || !optional.contains(name)) && isFittingType(
+                        compiler, available.get(name), entry.getValue(), new HashSet<>(comparedTypes));
+            });
         }
         if (members != null && (ConstantJavaType.LJAVA_LANG_STRING.equals(targetType.type())
                 || TypeConversionUtils.isPrimitiveType(TypeConversionUtils.getPrimitiveType(targetType.type()))
                 || targetTypeInfo != null && targetTypeInfo.isArray())) {
             return false;
         }
-        if (type.isKind(GenericTypeInfo.Kind.CLASS) && targetType.isKind(GenericTypeInfo.Kind.CLASS)
-                && type.type().equals(targetType.type())) {
-            var from = typeInfo.getElementTypes();
+        if (targetType.isKind(GenericTypeInfo.Kind.CLASS) && TypeConversionUtils.isObjectDescriptor(type.type())) {
+            List<GenericTypeInfo.ElementType> from;
+            if (type.isKind(GenericTypeInfo.Kind.CLASS) && type.type().equals(targetType.type())) {
+                from = typeInfo.getElementTypes();
+            } else {
+                String owner = TypeConversionUtils.descriptorToInternalName(targetType.type());
+                var declared = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(owner);
+                var arguments = compiler.getMemberResolver().getTypeArguments(type, owner);
+                from = declared == null ? List.of() : declared.getTypeParams().stream()
+                        .map(param -> arguments.getOrDefault(param, GenericTypeInfo.ElementType.OBJECT)).toList();
+            }
             var to = targetTypeInfo.getElementTypes();
             for (int i = 0; i < Math.min(from.size(), to.size()); i++) {
                 if (!isFittingType(compiler, from.get(i), to.get(i), comparedTypes)) {
@@ -582,7 +640,8 @@ public final class LiteralTypeUtils {
             }
         }
         if (typeInfo != null && targetTypeInfo != null && typeInfo.isRecord() && targetTypeInfo.isRecord()
-                && !isFittingType(compiler, typeInfo.getElementType(), targetTypeInfo.getElementType(), comparedTypes)) {
+                && (!Objects.equals(typeInfo.getKeyType(), targetTypeInfo.getKeyType())
+                || !isFittingType(compiler, typeInfo.getElementType(), targetTypeInfo.getElementType(), comparedTypes))) {
             return false;
         }
         if (typeInfo != null && targetTypeInfo != null && typeInfo.isArray() && targetTypeInfo.isArray()

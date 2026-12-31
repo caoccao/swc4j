@@ -57,6 +57,7 @@ import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.lang.reflect.TypeVariable;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -646,6 +647,7 @@ public final class CallUtils {
         } else if (!typeParams.isEmpty()) {
             typeArguments.putAll(inferTypeArguments(compiler, typeParams, method.declaration(), args, typeArguments));
         }
+        HeritageUtils.checkBounds(compiler, typeParams, typeArguments);
         for (Object typeParam : typeParams) {
             if (typeParam instanceof TypeVariable<?> typeVariable) {
                 typeArguments.putIfAbsent(typeVariable, JavaGenericsUtils.getBound(typeVariable));
@@ -730,8 +732,9 @@ public final class CallUtils {
     private static GenericTypeInfo.ElementType inferLiteralType(ByteCodeCompiler compiler, ISwc4jAstExpr expr)
             throws Swc4jByteCodeCompilerException {
         GenericTypeInfo.ElementType type = compiler.getTypeResolver().inferElementType(expr);
-        if (LiteralUtils.getConstant(compiler, expr) instanceof String name) {
-            return type.withTypeInfo(GenericTypeInfo.ofLiterals(Set.of(name)));
+        Object key = LiteralUtils.getConstant(compiler, expr);
+        if (key instanceof String || key instanceof BigDecimal) {
+            return type.withTypeInfo(GenericTypeInfo.ofLiterals(Set.of(key)));
         }
         Set<Object> names = new HashSet<>();
         if (AstUtils.stripParentheses(expr) instanceof Swc4jAstArrayLit arrayLit) {
@@ -903,6 +906,9 @@ public final class CallUtils {
                 return info.getElementTypes().stream().map(part -> contextualizeNumbers(compiler, expected, part, active))
                         .reduce(compiler.getTypeResolver()::getCommonType).orElse(value);
             }
+            if (constraint.isTuple()) {
+                return value.withTypeInfo(constraint.forLength(-1));
+            }
             if (constraint.isArray() && constraint.getElementType() != null) {
                 var item = info == null ? null : info.getElementType();
                 var required = constraint.getElementType();
@@ -964,7 +970,11 @@ public final class CallUtils {
             return;
         }
         var actual = inferLiteralType(compiler, expr);
-        if (literal instanceof Swc4jAstObjectLit || literal instanceof Swc4jAstArrayLit || literal instanceof Swc4jAstCondExpr) {
+        if (literal instanceof Swc4jAstArrayLit list && hasConstraint(parameter) && info.isTuple()
+                && list.getElems().stream().allMatch(item -> item.isPresent() && item.get().getSpread().isEmpty())
+                && info.isPossibleLength(list.getElems().size(), list.getElems().size())) {
+            actual = actual.withTypeInfo(info.forLength(list.getElems().size()));
+        } else if (literal instanceof Swc4jAstObjectLit || literal instanceof Swc4jAstArrayLit || literal instanceof Swc4jAstCondExpr) {
             actual = applyNumericConstraint(compiler, parameter, actual);
         }
         unify(compiler, typeParams, parameter, actual, result, true);
@@ -999,8 +1009,11 @@ public final class CallUtils {
             boolean isInteger = TypeConversionUtils.isNumericPrimitive(primitiveType)
                     && !ArithmeticUtils.isFloatingPoint(primitiveType) && !(variable instanceof TypeVariable<?>);
             if (isValue && isInteger && variable instanceof Swc4jAstTsTypeParam param && param.getDefault().isPresent()) {
-                result.integers.put(variable, new GenericTypeInfo.ElementType(type.getBoxedType(), null));
-            } else if (typeParams.stream().anyMatch(typeParam -> typeParam == variable) && !(isValue && isInteger)
+                result.integers.merge(variable, new GenericTypeInfo.ElementType(type.getBoxedType(), null),
+                        (left, right) -> compiler.getMemberResolver().isNumericWidening(left.type(), right.type()) ? right
+                                : compiler.getMemberResolver().isNumericWidening(right.type(), left.type()) ? left
+                                : new GenericTypeInfo.ElementType(ConstantJavaType.LJAVA_LANG_INTEGER, null));
+            } else if (typeParams.stream().anyMatch(typeParam -> typeParam == variable) && (!(isValue && isInteger) || isNameOfMember(variable))
                     && !ArithmeticUtils.isUnknown(compiler, type)) {
                 result.types.merge(variable, new GenericTypeInfo.ElementType(type.getBoxedType(),
                                 isNameOfMember(variable) ? type.genericTypeInfo() : type.withoutLiterals()),
@@ -1009,7 +1022,7 @@ public final class CallUtils {
             return;
         }
         // A recursive alias can lead back to the same pair through a member, a tuple or a list.
-        if (!visited.add(List.of(paramType, type))) {
+        if (GenericTypeInfo.repeatsObjects(paramType, type, visited) || !visited.add(List.of(paramType, type))) {
             return;
         }
         if (paramTypeInfo.getMembers() != null && !ArithmeticUtils.isUnknown(compiler, type)
@@ -1022,7 +1035,7 @@ public final class CallUtils {
                     boolean integer = ConstantJavaType.LJAVA_LANG_NUMBER.equals(actual.type());
                     unify(compiler, typeParams, member, integer
                             ? new GenericTypeInfo.ElementType(ConstantJavaType.ABBR_INTEGER, null) : actual,
-                            result, integer, visited);
+                            result, integer, new HashSet<>(visited));
                 }
             });
             return;
