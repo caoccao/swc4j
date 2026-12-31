@@ -16,11 +16,8 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.stmt;
 
-import com.caoccao.swc4j.ast.enums.Swc4jAstUnaryOp;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
-import com.caoccao.swc4j.ast.expr.Swc4jAstUnaryExpr;
-import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBigInt;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNull;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
@@ -380,6 +377,8 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
                 code.iconst(bool ? 1 : 0);
                 TypeConversionUtils.boxPrimitiveType(
                         code, classWriter, ConstantJavaType.ABBR_BOOLEAN, ConstantJavaType.LJAVA_LANG_BOOLEAN);
+            } else if (entry.getKey() instanceof BigInteger number) {
+                compiler.getBigIntLiteralProcessor().generateValue(code, classWriter, number, null);
             } else {
                 code.ldc2_w(cp.addDouble(((BigDecimal) entry.getKey()).doubleValue()));
                 TypeConversionUtils.boxPrimitiveType(
@@ -445,8 +444,9 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
             int low = keys[0];
             int high = keys[keys.length - 1];
             switchPc = code.tableswitch(low, high);
-            for (int value = low; value <= high; value++) {
-                targets.getOrDefault(value, defaultJumps).add(new Jump(switchPc, value - low));
+            // The last label may be Integer.MAX_VALUE.
+            for (int offset = 0; offset <= high - low; offset++) {
+                targets.getOrDefault(low + offset, defaultJumps).add(new Jump(switchPc, offset));
             }
         } else {
             switchPc = code.lookupswitch(keys);
@@ -515,16 +515,11 @@ public final class SwitchStatementProcessor extends BaseAstProcessor<Swc4jAstSwi
         if (expr instanceof Swc4jAstNull || compiler.getTypeResolver().isUndefined(expr)) {
             return NULL_LABEL;
         }
-        if (ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(type)) {
-            boolean negative = expr instanceof Swc4jAstUnaryExpr unary && unary.getOp() == Swc4jAstUnaryOp.Minus;
-            if ((negative ? AstUtils.stripParentheses(((Swc4jAstUnaryExpr) expr).getArg()) : expr)
-                    instanceof Swc4jAstBigInt literal) {
-                BigInteger value = compiler.getBigIntLiteralProcessor().getSignedValue(literal);
-                return negative ? value.negate() : value;
-            }
-        }
         EnumMember enumMember = getEnumMember(expr);
-        Object constant = enumMember != null ? null : LiteralUtils.getConstant(compiler, expr);
+        Object constant = enumMember != null ? null : LiteralUtils.getConstantValue(compiler, expr);
+        if (constant instanceof BigInteger && ConstantJavaType.LJAVA_MATH_BIGINTEGER.equals(type)) {
+            return constant;
+        }
         if (constant != null && ValueConversionUtils.getEnumValueType(compiler, type) != null) {
             var info = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(TypeConversionUtils.descriptorToInternalName(type));
             for (var entry : info.getEnumValues().entrySet()) {

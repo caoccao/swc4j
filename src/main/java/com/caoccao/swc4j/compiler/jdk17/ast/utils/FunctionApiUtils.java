@@ -17,7 +17,6 @@
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
 import com.caoccao.swc4j.compiler.utils.ScoreUtils;
-import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.JsTypeError;
 
 import java.lang.reflect.Array;
@@ -171,6 +170,25 @@ public final class FunctionApiUtils {
      */
     public static Object getArgument(Object args, int index) {
         return args == null || index >= Array.getLength(args) ? null : Array.get(args, index);
+    }
+
+    /**
+     * Copy the remaining arguments and preserve the component type of the original array.
+     *
+     * @param args the rest arguments
+     * @param start the first argument after the fixed parameters
+     * @return the remaining array, or null if the input is null
+     */
+    public static Object getRemainingArguments(Object args, int start) {
+        if (args == null) {
+            return null;
+        }
+        int count = Math.max(0, Array.getLength(args) - start);
+        Object result = Array.newInstance(args.getClass().getComponentType(), count);
+        if (count > 0) {
+            System.arraycopy(args, start, result, 0, count);
+        }
+        return result;
     }
 
     private static Method findFunctionMethod(Class<?> clazz) {

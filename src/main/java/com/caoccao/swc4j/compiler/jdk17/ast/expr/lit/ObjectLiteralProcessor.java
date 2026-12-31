@@ -588,6 +588,15 @@ public final class ObjectLiteralProcessor extends BaseAstProcessor<Swc4jAstObjec
                 ConstantJavaMethod.METHOD_INIT, ConstantJavaDescriptor.__V, objectLit, null);
         compiler.getMemory().pushCompilationContext(false);
         try {
+            if (members.stream().noneMatch(member -> "toString".equals(member.name))
+                    && typeInfo.getParentTypeInfos().stream().noneMatch(parent ->
+                    parent.getMethods().containsKey("toString"))) {
+                CodeBuilder text = new CodeBuilder();
+                text.ldc(instanceWriter.getConstantPool().addString("[object Object]"));
+                text.areturn();
+                MethodGenerationUtils.addMethod(compiler, instanceWriter, text, MethodGenerationUtils.ACC_PUBLIC,
+                        "toString", "()Ljava/lang/String;", objectLit, null);
+            }
             generateAccessors(instanceWriter, objectLit, typeInfo, members);
             new BridgeMethodProcessor(compiler).generate(
                     instanceWriter, objectLit, false, assertedLiterals.contains(objectLit), typeInfo);

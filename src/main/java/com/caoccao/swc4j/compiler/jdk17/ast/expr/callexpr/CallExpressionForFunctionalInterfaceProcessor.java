@@ -132,7 +132,10 @@ public final class CallExpressionForFunctionalInterfaceProcessor {
         }
         if (samInfo.isVarArgs()) {
             MethodInfo methodInfo = new MethodInfo(
-                    samInfo.methodName(), samInfo.methodDescriptor(), samInfo.returnType(), false, true);
+                    samInfo.methodName(), samInfo.methodDescriptor(), samInfo.returnType(), false, true, false,
+                    MemberAccess.PUBLIC, new MethodInfo.Signature(null, false, null,
+                    functionTypeInfo == null ? List.of() : functionTypeInfo.getParameterTypes().stream()
+                            .map(GenericTypeInfo.ElementType::genericTypeInfo).toList(), Set.of(), List.of(), null));
             CallUtils.generateArguments(compiler, code, classWriter, arguments,
                     new MemberResolver.ResolvedMethod(interfaceName, methodInfo, true), Map.of(), false);
         } else {

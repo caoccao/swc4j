@@ -143,17 +143,38 @@ public final class ForwardingUtils {
      */
     public static int[] unpackRest(CodeBuilder code, ClassWriter classWriter, LocalVariableTable locals,
                                    List<String> types, int[] slots, int count) {
+        return unpackRest(code, classWriter, locals, types, slots, count, false);
+    }
+
+    /**
+     * Read fixed parameters followed by an optional rest parameter from a rest array.
+     *
+     * @param code the method body
+     * @param classWriter the generated class
+     * @param locals the local variables
+     * @param types the slot types, updated with the unpacked arguments
+     * @param slots the parameter slots
+     * @param count the number of parameters in the implementation
+     * @param keepRest whether the last parameter takes the remaining array
+     * @return the slots with the individual arguments
+     */
+    public static int[] unpackRest(CodeBuilder code, ClassWriter classWriter, LocalVariableTable locals,
+                                   List<String> types, int[] slots, int count, boolean keepRest) {
         int start = slots.length - 1;
         int[] expanded = java.util.Arrays.copyOf(slots, count);
-        types.remove(start);
+        String arrayType = types.remove(start);
         for (int i = start; i < count; i++) {
-            types.add(ConstantJavaType.LJAVA_LANG_OBJECT);
-            expanded[i] = locals.allocateTemporary(ConstantJavaType.LJAVA_LANG_OBJECT);
+            boolean tail = keepRest && i == count - 1;
+            types.add(tail ? arrayType : ConstantJavaType.LJAVA_LANG_OBJECT);
+            expanded[i] = locals.allocateTemporary(types.get(i));
             code.aload(slots[start]);
             CodeGeneratorUtils.loadInt(code, classWriter, i - start);
             code.invokestatic(classWriter.getConstantPool().addMethodRef(
                     "com/caoccao/swc4j/compiler/jdk17/ast/utils/FunctionApiUtils",
-                    "getArgument", "(Ljava/lang/Object;I)Ljava/lang/Object;"));
+                    tail ? "getRemainingArguments" : "getArgument", "(Ljava/lang/Object;I)Ljava/lang/Object;"));
+            if (tail) {
+                code.checkcast(classWriter.getConstantPool().addClass(arrayType));
+            }
             code.astore(expanded[i]);
         }
         return expanded;
@@ -235,7 +256,7 @@ public final class ForwardingUtils {
             ByteCodeCompiler compiler, List<String> paramTypes, String returnType, MethodInfo target) {
         List<String> targetTypes = ScoreUtils.parseParameterDescriptors(target.descriptor());
         int fixedCount = getFixedCount(compiler, paramTypes, target);
-        if (paramTypes.size() < fixedCount) {
+        if (paramTypes.size() < fixedCount || target.isDefaultOverload() && paramTypes.size() > targetTypes.size()) {
             return false;
         }
         int count = fixedCount < targetTypes.size() ? paramTypes.size() : fixedCount;

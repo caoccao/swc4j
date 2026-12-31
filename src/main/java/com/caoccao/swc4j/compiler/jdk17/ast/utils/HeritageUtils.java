@@ -121,7 +121,8 @@ public final class HeritageUtils {
     public static List<GenericTypeInfo.ElementType> complete(
             ByteCodeCompiler compiler, ISwc4jAst ast, List<?> parameters, List<GenericTypeInfo.ElementType> supplied)
             throws Swc4jByteCodeCompilerException {
-        if (supplied.isEmpty() || supplied.size() == parameters.size()) {
+        if (supplied.size() == parameters.size() || supplied.isEmpty() && parameters.stream().anyMatch(
+                parameter -> !(parameter instanceof Swc4jAstTsTypeParam param) || param.getDefault().isEmpty())) {
             return supplied;
         }
         if (supplied.size() > parameters.size()) {

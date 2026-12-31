@@ -481,6 +481,19 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testComputedNumericMemberName(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const BIG = 1e21;
+                class Item {
+                  [BIG]: int = 5;
+                }
+                function f() {
+                  return JSON.stringify(new Item());
+                }""")).isEqualTo("{\"1e+21\":5}");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testConstructorsWithBranches(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 class A {
@@ -1805,6 +1818,37 @@ public class TestByteCodeCompilerMembers extends BaseTestCompilePrograms {
                   const b = new B();
                   return [B.s(2), b.g, b.m()]
                 }""")).hasToString("[3, 8, AA]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testTypedConstantMemberNames(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const KEY: String = "id";
+                interface Row {
+                  [KEY]: int;
+                }
+                function f() {
+                  const r: Row = { [KEY]: 5 };
+                  return r.id;
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const KEY: String = "id";
+                class Row {
+                  [KEY]: int = 5;
+                }
+                function f() {
+                  return new Row().id;
+                }""")).isEqualTo(5);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                namespace Fields {
+                  export const KEY: String = "value";
+                  export interface Row { [KEY]: int; }
+                }
+                function f() {
+                  const row: Fields.Row = { value: 3 };
+                  return row.value;
+                }""")).isEqualTo(3);
     }
 
     @ParameterizedTest

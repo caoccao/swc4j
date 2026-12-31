@@ -348,7 +348,8 @@ public final class PatternExtractionUtils {
         ElementType objectType = getPatternType(compiler, objectPat, sourceType);
         // The runtime helper reads the members of maps and of instances
         boolean isMap = isMap(compiler, type);
-        boolean isTypedMap = !ConstantJavaType.LJAVA_LANG_OBJECT.equals(type) && objectType.genericTypeInfo() != null;
+        boolean isTypedMap = !ConstantJavaType.LJAVA_LANG_OBJECT.equals(type)
+                && objectType.genericTypeInfo() != null && !objectType.genericTypeInfo().isRecord();
         int objectSlot = localVariableTable.allocateTemporary(type);
         code.astore(objectSlot);
         boolean hasRest = objectPat.getProps().stream().anyMatch(prop -> prop instanceof Swc4jAstRestPat);
@@ -516,6 +517,12 @@ public final class PatternExtractionUtils {
             throws Swc4jByteCodeCompilerException {
         ISwc4jAstPat target = pat instanceof Swc4jAstAssignPat assignPat ? assignPat.getLeft() : pat;
         ISwc4jAstExpr expr = pat instanceof Swc4jAstAssignPat assignPat ? assignPat.getRight() : defaultExpr.orElse(null);
+        if (expr != null && OBJECT.equals(type) && target instanceof Swc4jAstBindingIdent && !isAnnotated(compiler, target)) {
+            ElementType defaultType = compiler.getTypeResolver().inferElementType(expr);
+            if (TypeConversionUtils.isNumericPrimitive(defaultType.type())) {
+                return new ElementType(defaultType.getBoxedType(), null);
+            }
+        }
         if (expr == null || !(target instanceof Swc4jAstBindingIdent) || isAnnotated(compiler, target)
                 || OBJECT.equals(type) || type.genericTypeInfo() != null || LiteralUtils.isConvertible(compiler, expr, type.type())) {
             return type;

@@ -16,6 +16,7 @@
 
 package com.caoccao.swc4j.compiler.jdk17.ast.utils;
 
+import com.caoccao.swc4j.ast.clazz.Swc4jAstKeyValueProp;
 import com.caoccao.swc4j.ast.enums.Swc4jAstBinaryOp;
 import com.caoccao.swc4j.ast.enums.Swc4jAstUnaryOp;
 import com.caoccao.swc4j.ast.expr.Swc4jAstArrowExpr;
@@ -26,21 +27,27 @@ import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
 import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstSeqExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstTpl;
+import com.caoccao.swc4j.ast.expr.Swc4jAstTsConstAssertion;
 import com.caoccao.swc4j.ast.expr.Swc4jAstUnaryExpr;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
+import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBigInt;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstBool;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNumber;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstObjectLit;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstStr;
+import com.caoccao.swc4j.ast.interfaces.ISwc4jAst;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.CodeBuilder;
 import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.GenericTypeInfo;
+import com.caoccao.swc4j.compiler.jdk17.MemberResolver;
 import com.caoccao.swc4j.compiler.utils.TypeConversionUtils;
 import com.caoccao.swc4j.exceptions.Swc4jByteCodeCompilerException;
 
 import java.math.BigDecimal;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Set;
 
@@ -94,6 +101,91 @@ public final class LiteralUtils {
         GenericTypeInfo typeInfo = compiler.getTypeResolver().inferGenericTypeInfo(innerExpr);
         Set<?> literals = typeInfo == null ? null : typeInfo.getLiterals();
         return literals != null && literals.size() == 1 && !typeInfo.isNullable() ? literals.iterator().next() : null;
+    }
+
+    /**
+     * Resolve a value for a case label or a computed name without narrowing the declared type of the constant.
+     *
+     * @param compiler the compiler
+     * @param expr the expression
+     * @return the literal value or null if the expression is dynamic
+     * @throws Swc4jByteCodeCompilerException if the expression is invalid
+     */
+    public static Object getConstantValue(ByteCodeCompiler compiler, ISwc4jAstExpr expr)
+            throws Swc4jByteCodeCompilerException {
+        return getConstantValue(compiler, expr, Collections.newSetFromMap(new IdentityHashMap<>()));
+    }
+
+    private static Object getConstantValue(ByteCodeCompiler compiler, ISwc4jAstExpr expr, Set<ISwc4jAst> visited)
+            throws Swc4jByteCodeCompilerException {
+        expr = AstUtils.stripParentheses(expr);
+        if (!visited.add(expr)) {
+            return null;
+        }
+        if (expr instanceof Swc4jAstTsConstAssertion assertion) {
+            return getConstantValue(compiler, assertion.getExpr(), visited);
+        }
+        boolean minus = expr instanceof Swc4jAstUnaryExpr unary && unary.getOp() == Swc4jAstUnaryOp.Minus;
+        if ((minus ? AstUtils.stripParentheses(((Swc4jAstUnaryExpr) expr).getArg()) : expr)
+                instanceof Swc4jAstBigInt literal) {
+            var value = compiler.getBigIntLiteralProcessor().getSignedValue(literal);
+            return minus ? value.negate() : value;
+        }
+        Object value = getConstant(compiler, expr);
+        if (value != null) {
+            return value;
+        }
+        MemberResolver.ResolvedField field = null;
+        if (expr instanceof Swc4jAstIdent ident) {
+            var context = compiler.getMemory().getCompilationContext();
+            if (context.getInferredType(ident.getSym(), null) != null) {
+                var init = context.getVariableDetails(ident.getSym()).constantExpr();
+                return init == null ? null : getConstantValue(compiler, init, visited);
+            }
+            field = compiler.getTypeResolver().findModuleVariable(ident.getSym());
+        } else if (expr instanceof Swc4jAstMemberExpr member) {
+            String name = compiler.getTypeResolver().extractMemberExprPropName(member);
+            String owner = ValueLocation.getClassReference(compiler, member.getObj());
+            if (name != null && owner != null) {
+                field = compiler.getMemberResolver().findField(owner, name);
+            } else if (name != null && member.getObj() instanceof Swc4jAstIdent ident) {
+                var context = compiler.getMemory().getCompilationContext();
+                ISwc4jAstExpr initializer;
+                if (context.getInferredType(ident.getSym(), null) != null) {
+                    initializer = context.getVariableDetails(ident.getSym()).constantExpr();
+                } else {
+                    var source = compiler.getTypeResolver().findModuleVariable(ident.getSym());
+                    initializer = source != null && source.fieldInfo().isReadonly()
+                            ? source.fieldInfo().initializer().orElse(null) : null;
+                }
+                if (initializer instanceof Swc4jAstTsConstAssertion assertion
+                        && assertion.getExpr() instanceof Swc4jAstObjectLit object) {
+                    for (int i = object.getProps().size() - 1; i >= 0; i--) {
+                        if (!(object.getProps().get(i) instanceof Swc4jAstKeyValueProp pair)) {
+                            return null;
+                        }
+                        if (name.equals(AstUtils.extractPropertyName(pair.getKey()))) {
+                            return getConstantValue(compiler, pair.getValue(), visited);
+                        }
+                    }
+                }
+            }
+        }
+        if (field == null || !field.fieldInfo().isStatic() || !field.fieldInfo().isReadonly()) {
+            return null;
+        }
+        if (field.fieldInfo().initializer().isPresent()) {
+            return getConstantValue(compiler, field.fieldInfo().initializer().get(), visited);
+        }
+        Class<?> clazz = compiler.getMemory().getClassResolver().resolveOrNull(field.owner().replace('/', '.'));
+        if (clazz != null) {
+            try {
+                return ConstantValueReader.read(clazz.getField(field.fieldInfo().name()));
+            } catch (NoSuchFieldException ignored) {
+                // Only public fields of Java classes can supply constants.
+            }
+        }
+        return null;
     }
 
     /**

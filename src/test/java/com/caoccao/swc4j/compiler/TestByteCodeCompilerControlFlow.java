@@ -27,6 +27,25 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testBigIntCaseOnObject(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(x: Object): String {
+                  switch (x) {
+                    case 1n:
+                      return "bigint";
+                    case 1:
+                      return "int";
+                    default:
+                      return "other";
+                  }
+                }
+                function f() {
+                  return [g(1n), g(1), g("1")];
+                }""")).hasToString("[bigint, int, other]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testBigIntSwitch(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 function name(n: bigint) {
@@ -230,6 +249,115 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
                     }
                   }
                 }""")).isEqualTo(21);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testConstantCaseLabels(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const MAX: int = 5;
+                function g(x: int): String {
+                  switch (x) {
+                    case MAX:
+                      return "max";
+                    default:
+                      return "other";
+                  }
+                }
+                function f() {
+                  return [g(5), g(6)];
+                }""")).hasToString("[max, other]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Status {
+                  static readonly OPEN: String = "open";
+                  static readonly DONE: String = "done";
+                }
+                function g(s: String): int {
+                  switch (s) {
+                    case Status.OPEN:
+                      return 1;
+                    case Status.DONE:
+                      return 2;
+                    default:
+                      return 0;
+                  }
+                }
+                function f() {
+                  return [g("open"), g("done"), g("x")];
+                }""")).hasToString("[1, 2, 0]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const MAX = 5n;
+                function g(x: bigint): String {
+                  switch (x) {
+                    case MAX:
+                      return "max";
+                    default:
+                      return "other";
+                  }
+                }
+                function f() {
+                  return [g(5n), g(6n)];
+                }""")).hasToString("[max, other]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { Integer } from "java.lang";
+                function g(x: int): String {
+                  switch (x) {
+                    case Integer.MAX_VALUE:
+                      return "max";
+                    default:
+                      return "other";
+                  }
+                }
+                function f() {
+                  return g(2147483647);
+                }""")).isEqualTo("max");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const LIMIT = { MIN: 1, MAX: 5 } as const;
+                function g(x: int): String {
+                  switch (x) {
+                    case LIMIT.MAX:
+                      return "max";
+                    case LIMIT.MIN:
+                      return "min";
+                    default:
+                      return "other";
+                  }
+                }
+                function f() {
+                  return [g(5), g(1)];
+                }""")).hasToString("[max, min]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const limits = { min: 2 } as const;
+                  switch (2) {
+                    case limits.min: return 4;
+                    default: return 1;
+                  }
+                }""")).isEqualTo(4);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { XMLConstants } from "javax.xml";
+                function f() {
+                  switch ("") {
+                    case XMLConstants.DEFAULT_NS_PREFIX: return 1;
+                    default: return 0;
+                  }
+                }""")).isEqualTo(1);
+        assertNotCompilable(jdkVersion, """
+                import { File } from "java.io";
+                function f() {
+                  switch ("/") {
+                    case File.separator: return 1;
+                    default: return 2;
+                  }
+                }""", "Switch case value must be a constant String");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  let x: int = 2;
+                  switch (2) {
+                    case x: return 1;
+                    default: return 0;
+                  }
+                }""", "Switch case value must be a constant int");
     }
 
     @ParameterizedTest
@@ -583,6 +711,48 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
                   }
                   return n
                 }""")).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testJavaExceptionsAsErrors(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { Integer } from "java.lang";
+                function parse(s: String): String {
+                  try {
+                    return `${Integer.parseInt(s)}`;
+                  } catch (e) {
+                    return "failed: " + (e as Error).message;
+                  }
+                }
+                function f() {
+                  return parse("x");
+                }""")).isEqualTo("failed: For input string: \"x\"");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                import { IOException } from "java.io";
+                function log(e: Error): String {
+                  return e.message;
+                }
+                function f() {
+                  try {
+                    throw new IOException("disk");
+                  } catch (e) {
+                    if (e instanceof Error) return log(e);
+                    return "?";
+                  }
+                }""")).isEqualTo("disk");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Result = { ok: boolean; error?: Error };
+                function read(s: String | null): Result {
+                  try {
+                    return { ok: s!.length > 0 };
+                  } catch (e) {
+                    return { ok: false, error: e as Error };
+                  }
+                }
+                function f() {
+                  return read(null).error!.name;
+                }""")).isEqualTo("TypeError");
     }
 
     @ParameterizedTest
@@ -1261,6 +1431,42 @@ public class TestByteCodeCompilerControlFlow extends BaseTestCompilePrograms {
                     }
                   }
                 }""")).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testShadowedGuardAtBlockExit(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(v: Object): Object {
+                  while (true) {
+                    const v: Object = "x";
+                    if (typeof v === "string") break;
+                  }
+                  return v;
+                }
+                function f() {
+                  return [g(5), g("a")];
+                }""")).hasToString("[5, a]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(v: String | int): Object {
+                  for (let v: String | int = 1 as any; typeof v === "number"; v = "a") {}
+                  return typeof v === "number" ? v + 1 : v;
+                }
+                function f() {
+                  return [g(5), g("x")];
+                }""")).hasToString("[6, x]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function g(v: String | double): double {
+                  try {
+                    const v: String | double = "x" as any;
+                    if (typeof v !== "string") return 0;
+                  } finally {
+                  }
+                  return typeof v === "number" ? v / 2 : v.length;
+                }
+                function f() {
+                  return [g(5), g("abc")];
+                }""")).hasToString("[2.5, 3.0]");
     }
 
     @ParameterizedTest

@@ -395,6 +395,102 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testContextualRestParameters(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const join: (...parts: Array<String>) => String = (...p) => p.map((x) => x.toUpperCase()).join("-");
+                function f() {
+                  return join("a", "b");
+                }""")).isEqualTo("A-B");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Log {
+                  write(...parts: Array<String>): String;
+                }
+                const log: Log = { write: (...p) => p.map((x) => x.toUpperCase()).join("-") };
+                function f() {
+                  return log.write("a", "b");
+                }""")).isEqualTo("A-B");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Run = (...hs: Array<(s: String) => int>) => int;
+                const run: Run = (...hs) => hs.reduce((sum, h) => sum + h("ab"), 0);
+                function f() {
+                  return run((s) => s.length, (s) => 1);
+                }""")).isEqualTo(3);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testDeclaredOverloadSignatures(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function parse(x: String): int;
+                function parse(x: int): String;
+                function parse(x: any): any {
+                  return typeof x === "number" ? "n" + x : x.length;
+                }
+                function f() {
+                  return parse(5).toUpperCase();
+                }""")).isEqualTo("N5");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Registry {
+                  get(k: "size"): int;
+                  get(k: "name"): String;
+                  get(k: String): any {
+                    return k === "size" ? 5 : "q";
+                  }
+                }
+                function f() {
+                  const r = new Registry();
+                  return [r.get("size") + 1, r.get("name").toUpperCase()];
+                }""")).hasToString("[6, Q]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Source {
+                  on(e: "data", h: (n: int) => void): void;
+                  on(e: "text", h: (s: String) => void): void;
+                  on(e: String, h: any): void {
+                    (h as (x: any) => void)(e === "data" ? 5 : "q");
+                  }
+                }
+                function f() {
+                  let r = "";
+                  const s = new Source();
+                  s.on("data", (n) => {
+                    r += n + 1;
+                  });
+                  s.on("text", (t) => {
+                    r += t.toUpperCase();
+                  });
+                  return r;
+                }""")).isEqualTo("6Q");
+        assertNotCompilable(jdkVersion, """
+                function parse(x: String): int;
+                function parse(x: int): String;
+                function parse(x: any): any {
+                  return typeof x === "number" ? "n" + x : x.length;
+                }
+                function f() {
+                  return parse(true);
+                }""",
+                "No overload of parse accepts these arguments");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Parser {
+                  run(x: int): String;
+                  run(x: String): int;
+                  run(x: any): any { return "x"; }
+                  static run(x: String): String { return x; }
+                }
+                function f() {
+                  return Parser.run("x");
+                }""")).isEqualTo("x");
+        assertNotCompilable(jdkVersion, """
+                function parse(x: "n"): int;
+                function parse(x: "s"): String;
+                function parse(x: any): any { return x; }
+                function f() {
+                  return parse("q");
+                }""", "No overload of parse accepts these arguments");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testDefaultParametersOfArrowFunctions(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): int {
@@ -659,6 +755,30 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testDefaultsAfterDestructuring(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function area({ w, h }: { w: double; h: double }, scale = w): double {
+                  return w * h * scale;
+                }
+                function f() {
+                  return area({ w: 2, h: 3 });
+                }""")).isEqualTo(12.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const total = ([a, b]: Array<int>, sum = a + b): int => sum;
+                function f() {
+                  return total([1, 2]);
+                }""")).isEqualTo(3);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Box {
+                  constructor({ w }: { w: int }, readonly half = w / 2.0) {}
+                }
+                function f() {
+                  return new Box({ w: 5 }).half;
+                }""")).isEqualTo(2.5D);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testDestructuredParameters(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 function g({a, b}: Record<String, int>): int {
@@ -874,6 +994,21 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testGenericRestCallbacks(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const pipe = <T>(x: T, ...hs: Array<(v: T) => T>): T => hs.reduce((a, h) => h(a), x);
+                function f() {
+                  return pipe("a", (s) => s + "b", (s) => s.toUpperCase());
+                }""")).isEqualTo("AB");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                const chain = <T>(...hs: Array<(v: T) => T>) => (x: T): T => hs.reduce((a, h) => h(a), x);
+                function f() {
+                  return chain<String>((s) => s + "b", (s) => s.toUpperCase())("a");
+                }""")).isEqualTo("AB");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testIdentityOfFunctions(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 function g() {}
@@ -920,6 +1055,41 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
                   const h = [g];
                   return h.indexOf(g)
                 }""")).isEqualTo(0);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testIncompatibleDefaultParameterReferences(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                function twice(n: int = 2): int {
+                  return n * 2;
+                }
+                function f() {
+                  const h: (s: String) => int = twice;
+                  return h("9");
+                }""",
+                "No overload of twice can be used");
+        assertNotCompilable(jdkVersion, """
+                function label(s: String = "none"): String {
+                  return `<${s}>`;
+                }
+                interface Format {
+                  show(n: int): String;
+                }
+                function f() {
+                  const x: Format = { show: label };
+                  return x.show(5);
+                }""",
+                "No overload of label can be used");
+        assertNotCompilable(jdkVersion, """
+                function half(n = 2) {
+                  return `${n}`;
+                }
+                function f() {
+                  const h: (n: double) => String = half;
+                  return h(7.5);
+                }""",
+                "No overload of half can be used");
     }
 
     @ParameterizedTest
@@ -1080,6 +1250,56 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testNarrowCallbackParameters(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                function twice(n: int): int {
+                  return n * 2;
+                }
+                function f() {
+                  const l: Array<double> = [1.5, 2.5];
+                  return l.map(twice);
+                }""",
+                "The callback parameter of type int cannot accept Double");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  const l: Array<double> = [1.5, 2.5];
+                  let sum: double = 0;
+                  l.forEach((n: int) => {
+                    sum += n;
+                  });
+                  return sum;
+                }""",
+                "The callback parameter of type int cannot accept Double");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  const h: (n: double) => double = (n: int) => n * 2;
+                  return h(1.5);
+                }""",
+                "The callback parameter of type int cannot accept double");
+        assertNotCompilable(jdkVersion, """
+                function twice(n: int): int {
+                  return n * 2;
+                }
+                function f() {
+                  const l: Array<String> = ["a"];
+                  return l.map(twice);
+                }""",
+                "The callback parameter of type int cannot accept String");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  const twice = (n: int) => n * 2;
+                  const values: Array<double> = [1.5];
+                  return values.map(twice);
+                }""", "The callback parameter of type int cannot accept Double");
+        assertNotCompilable(jdkVersion, """
+                function f() {
+                  const twice: (...a: Array<double>) => int = (n: int) => n * 2;
+                  return twice(1.5);
+                }""", "The callback parameter of type int cannot accept double");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testNestedFunctionDiagnostic(JdkVersion jdkVersion) {
         assertNotCompilable(jdkVersion, """
                 function f() {
@@ -1115,6 +1335,28 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
                   const g = x as (a?: string | null, b?: number) => any;
                   return [g(), g(null)];
                 }""")).hasToString("[d1, N1]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testNullableFunctionResults(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const ok = true as boolean;
+                  const h = ok ? (x: int) => "a" : (x: int) => null;
+                  return h(1)?.toUpperCase();
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const hs = [(x: int) => "a", (x: int) => null];
+                  return hs[0](1)?.toUpperCase();
+                }""")).isEqualTo("A");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const ok = true as boolean;
+                  const h = ok ? (x: int) => { return "a"; } : (x: int) => { return null; };
+                  return h(1)?.toUpperCase();
+                }""")).isEqualTo("A");
     }
 
     @ParameterizedTest
@@ -1338,6 +1580,18 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
                   const i: I = new C();
                   return [i.g(), i.g(1)];
                 }""")).hasToString("[0, 1]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testPatternDefaultType(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function half({ size = 1.5 } = {}) {
+                  return size / 2;
+                }
+                function f() {
+                  return [half(), half({ size: 5 })];
+                }""")).hasToString("[0.75, 2.5]");
     }
 
     @ParameterizedTest
@@ -1729,6 +1983,23 @@ public class TestByteCodeCompilerFunctions extends BaseTestCompilePrograms {
                 function f() {
                   return id<int>(5) / 2;
                 }""");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testSplitRestParameters(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Sum = (...a: Array<int>) => int;
+                const h: Sum = (first, ...rest) => first * 10 + rest.length;
+                function f() {
+                  return [h(1, 2, 3), h(4)];
+                }""")).hasToString("[12, 40]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                type Format = (text: String, ...args: Array<int>) => String;
+                const h: Format = (text, first, ...rest) => `${text}${first}/${rest.length}`;
+                function f() {
+                  return h("a", 1, 2, 3);
+                }""")).isEqualTo("a1/2");
     }
 
     @ParameterizedTest

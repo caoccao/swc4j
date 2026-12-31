@@ -304,6 +304,31 @@ public class TestByteCodeCompilerText extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testInterfaceLiteralStringConversion(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Point {
+                  x: int;
+                }
+                function f() {
+                  const p: Point = { x: 3 };
+                  return `${p}`;
+                }""")).isEqualTo("[object Object]");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Point {
+                  x: int;
+                }
+                function f() {
+                  const l: Array<Point> = [{ x: 3 }];
+                  try {
+                    throw new Error("bad " + l);
+                  } catch (e) {
+                    return (e as Error).message;
+                  }
+                }""")).isEqualTo("bad [object Object]");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testListsAndObjects(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 export function f(): string {

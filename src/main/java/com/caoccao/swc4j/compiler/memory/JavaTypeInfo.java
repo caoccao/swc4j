@@ -60,6 +60,8 @@ public final class JavaTypeInfo {
     private final Map<String, Object> enumValues;
     private final Map<String, FieldInfo> fields;
     private final String internalName;
+    // Source overloads have no JVM methods. Preserve their order separately from default-argument overloads.
+    private final Map<String, Map<ISwc4jAst, List<MethodInfo>>> declaredOverloads = new HashMap<>();
     private final Map<String, List<MethodInfo>> methods;
     /**
      * The methods of an interface that a class does not need to implement.
@@ -287,7 +289,16 @@ public final class JavaTypeInfo {
     }
 
     /**
-     * Gets all methods in this type.
+     * Get the TypeScript overload declarations, including pending signatures in source order.
+     *
+     * @return the overloads grouped by method name and declaration
+     */
+    public Map<String, Map<ISwc4jAst, List<MethodInfo>>> getDeclaredOverloads() {
+        return declaredOverloads;
+    }
+
+    /**
+     * Get the methods emitted in the class file.
      *
      * @return the map of method names to method lists
      */

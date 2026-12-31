@@ -2683,6 +2683,53 @@ public class TestByteCodeCompilerInterfacesAndEnums extends BaseTestCompileProgr
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testIncompatibleDefaultParameterImplementations(JdkVersion jdkVersion) {
+        assertNotCompilable(jdkVersion, """
+                interface Store {
+                  put(key: String): String;
+                }
+                class Memory implements Store {
+                  put(slot: int = 0): String {
+                    return `slot ${slot}`;
+                  }
+                }
+                function f() {
+                  const s: Store = new Memory();
+                  return s.put("a");
+                }""",
+                "Class Memory is not abstract and does not implement put(String): String of Store");
+        assertNotCompilable(jdkVersion, """
+                abstract class Task {
+                  abstract run(name: String): String;
+                }
+                class Copy extends Task {
+                  run(count: int = 1): String {
+                    return `copy ${count}`;
+                  }
+                }
+                function f() {
+                  const t: Task = new Copy();
+                  return t.run("a");
+                }""",
+                "Class Copy is not abstract and does not implement run(String): String of Task");
+        assertNotCompilable(jdkVersion, """
+                interface Store {
+                  put(key: String): String;
+                }
+                class Memory {
+                  put(slot: int = 0): String {
+                    return `slot ${slot}`;
+                  }
+                }
+                function f() {
+                  const s: Store = new Memory();
+                  return s.put("a");
+                }""",
+                "Type Memory cannot be converted to Store");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testIndexedInterfaceDeletion(JdkVersion jdkVersion) throws Exception {
         assertNotCompilable(jdkVersion, """
                 interface P {

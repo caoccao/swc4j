@@ -98,7 +98,6 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
             List<String> targetParamTypes = registry.getParamTypes(targetType);
             GenericTypeInfo functionTypeInfo = getFunctionTypeInfo(arrowExpr, targetType, targetTypeInfo);
             boolean unpack = targetParamTypes != null && !params.isEmpty()
-                    && !(params.get(params.size() - 1) instanceof Swc4jAstRestPat)
                     && registry.getSamMethodInfo(TypeConversionUtils.descriptorToInternalName(targetType)).isVarArgs();
             if (params.stream().anyMatch(param -> param instanceof Swc4jAstAssignPat)) {
                 compiler.getVariableAnalyzer().inferParameterTypes(params);
@@ -111,14 +110,27 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
                         compiler.getTypeResolver().extractParameterElementType(param);
                 boolean isAnnotated = compiler.getTypeResolver().getTypeAnn(
                         param instanceof Swc4jAstAssignPat assignPat ? assignPat.getLeft() : param).isPresent();
-                if (!isAnnotated && !(param instanceof Swc4jAstRestPat)) {
-                    if (unpack && i >= targetParamTypes.size() - 1) {
-                        String arrayType = targetParamTypes.get(targetParamTypes.size() - 1);
+                if (unpack && i >= targetParamTypes.size() - 1) {
+                    int start = targetParamTypes.size() - 1;
+                    String arrayType = targetParamTypes.get(start);
+                    GenericTypeInfo arrayInfo = functionTypeInfo == null || functionTypeInfo.getParameterTypes().size() <= start
+                            ? null : functionTypeInfo.getParameterTypes().get(start).genericTypeInfo();
+                    if (isAnnotated && !(param instanceof Swc4jAstRestPat)) {
+                        compiler.getFunctionTypeResolver().checkCallbackParameter(
+                                param, TypeConversionUtils.getArrayElementType(arrayType), paramType.type());
+                    } else if (!isAnnotated && param instanceof Swc4jAstRestPat) {
+                        paramType = new GenericTypeInfo.ElementType(arrayType, arrayInfo);
+                    } else if (!isAnnotated) {
+                        var element = arrayInfo == null ? null : arrayInfo.getElementType();
                         paramType = new GenericTypeInfo.ElementType(TypeConversionUtils.getWrapperType(
-                                TypeConversionUtils.getArrayElementType(arrayType)), null);
-                    } else {
-                        paramType = getContextualType(paramType, functionTypeInfo, targetParamTypes, i);
+                                TypeConversionUtils.getArrayElementType(arrayType)), element == null ? null : element.genericTypeInfo());
                     }
+                } else if (!isAnnotated && !(param instanceof Swc4jAstRestPat)) {
+                    paramType = getContextualType(paramType, functionTypeInfo, targetParamTypes, i);
+                } else if (isAnnotated && functionTypeInfo != null && i < functionTypeInfo.getParameterTypes().size()
+                        && !(param instanceof Swc4jAstRestPat)) {
+                    compiler.getFunctionTypeResolver().checkCallbackParameter(
+                            param, functionTypeInfo.getParameterTypes().get(i).type(), paramType.type());
                 }
                 paramTypes.add(paramType);
                 // An omitted argument has to be distinguishable from every value
@@ -471,8 +483,9 @@ public final class ArrowExpressionProcessor extends BaseAstProcessor<Swc4jAstArr
         int[] slots = slotTypes.stream().mapToInt(localVariableTable::allocateTemporary).toArray();
         localVariableTable.setParameters();
         if (typeInfo.samInfo().isVarArgs() && params.size() >= slots.length
-                && !(params.get(params.size() - 1) instanceof Swc4jAstRestPat)) {
-            slots = ForwardingUtils.unpackRest(code, classWriter, localVariableTable, slotTypes, slots, params.size());
+                && (params.size() > slots.length || !(params.get(params.size() - 1) instanceof Swc4jAstRestPat))) {
+            slots = ForwardingUtils.unpackRest(code, classWriter, localVariableTable, slotTypes, slots, params.size(),
+                    params.get(params.size() - 1) instanceof Swc4jAstRestPat);
         }
         int[] variableSlots = slots.clone();
         for (int i = 0; i < params.size(); i++) {

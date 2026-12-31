@@ -2026,7 +2026,7 @@ public class CodeBuilder {
         writeInt(0); // the default offset
         writeInt(low);
         writeInt(high);
-        for (int i = low; i <= high; i++) {
+        for (long i = low; i <= high; i++) {
             writeInt(0);
         }
         return switchPc;

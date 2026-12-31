@@ -37,7 +37,6 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.AstUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CodeGeneratorUtils;
-import com.caoccao.swc4j.compiler.jdk17.ast.utils.ConstantUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.HeritageUtils;
 import com.caoccao.swc4j.compiler.memory.*;
 import com.caoccao.swc4j.compiler.utils.JvmNameUtils;
@@ -143,13 +142,20 @@ public final class ClassCollector {
             boolean isOptional,
             MemberAccess access,
             boolean isReadonly) throws Swc4jByteCodeCompilerException {
-        GenericTypeInfo.ElementType type = compiler.getTypeResolver().toValueType(typeAnn);
-        type = isOptional ? compiler.getTypeResolver().toOptionalType(type) : type;
+        GenericTypeInfo.ElementType type;
+        boolean deferred = false;
+        try {
+            type = compiler.getTypeResolver().toValueType(typeAnn);
+            type = isOptional ? compiler.getTypeResolver().toOptionalType(type) : type;
+        } catch (PendingTypeException e) {
+            type = GenericTypeInfo.ElementType.OBJECT;
+            deferred = true;
+        }
         // The type of an initializer can depend on methods that are collected later
         boolean isInferred = typeAnn.isEmpty() && initializer.isPresent();
         MemberResolver.ResolvedField inheritedField = isStatic || access == MemberAccess.PRIVATE
                 ? null : findDeclaredField(classInfo.typeInfo, name);
-        boolean isPending = isInferred || inheritedField != null && inheritedField.fieldInfo().descriptor() == null;
+        boolean isPending = deferred || isInferred || inheritedField != null && inheritedField.fieldInfo().descriptor() == null;
         String declaredDescriptor = type.type();
         String descriptor = isPending ? null : declaredDescriptor;
         FieldInfo fieldInfo = new FieldInfo(jvmName, descriptor, isStatic, initializer, access, isReadonly,
@@ -158,8 +164,7 @@ public final class ClassCollector {
                         : findInheritedField(declaration, classInfo.typeInfo, name, descriptor));
         classInfo.typeInfo.addField(name, fieldInfo);
         if (isPending) {
-            pendingMembers.add(new ClassFieldInfo(classInfo, name, declaration, fieldInfo, isInferred
-                    ? null : new GenericTypeInfo.ElementType(declaredDescriptor, type.genericTypeInfo())));
+            pendingMembers.add(new ClassFieldInfo(classInfo, name, declaration, fieldInfo, typeAnn, isOptional));
         }
     }
 
@@ -232,52 +237,43 @@ public final class ClassCollector {
                     pendingMembers.add(new VariableInfo(classInfo, varDecl, declarator));
                 }
             }
-            for (Swc4jAstFnDecl fnDecl : functionRegistry.getFunctions(packageName)) {
+            for (var declaration : declarations) {
+                if (!packageName.equals(declaration.packageName())
+                        || !(declaration.decl() instanceof Swc4jAstFnDecl fnDecl) || fnDecl.isDeclare()) {
+                    continue;
+                }
                 String name = fnDecl.getIdent().getSym();
                 pendingMembers.add(new ClassMethodInfo(classInfo, fnDecl.getFunction(), name,
                         JvmNameUtils.encode(name), true, false, MemberAccess.PUBLIC, Swc4jAstMethodKind.Method));
             }
         }
-        collectModuleValues(pendingMembers);
-        compiler.getTsInterfaceCollector().collect(declarations);
-        collectMembers(classInfos, pendingMembers);
-    }
-
-    /**
-     * Resolve the module values that member annotations can query before collecting interfaces and classes.
-     * Retry dependent values with provisional function signatures, then infer the functions again once all
-     * classes are available.
-     */
-    private void collectModuleValues(List<PendingMember> pendingMembers) {
+        // A type query can precede the class or function that it reads. Advertise the names before
+        // evaluating initializers, so an unavailable result is retried rather than inferred as Object.
+        for (ClassInfo info : classInfos) {
+            for (var member : info.clazz.getBody()) {
+                String name = member instanceof Swc4jAstClassProp field ? AstUtils.extractPropertyName(field.getKey())
+                        : member instanceof Swc4jAstClassMethod method ? AstUtils.extractPropertyName(method.getKey()) : null;
+                if (name != null) {
+                    info.typeInfo.getPendingMethods().add(name);
+                }
+            }
+        }
+        for (PendingMember member : pendingMembers) {
+            if (member instanceof ClassMethodInfo method) {
+                method.classInfo.typeInfo.getPendingMethods().add(method.name);
+            }
+        }
         List<PendingMember> variables = new ArrayList<>(pendingMembers.stream()
                 .filter(member -> member instanceof VariableInfo).toList());
         Map<PendingMember, Swc4jByteCodeCompilerException> errors = new IdentityHashMap<>();
         while (variables.removeIf(member -> collectPendingMember(member, errors))) {
-            // A variable can refer to a later declaration.
+            // Resolve independent module values, including forward references.
         }
-        if (!variables.isEmpty()) {
-            // A queried constant can itself be the result of a top-level function.
-            for (PendingMember member : pendingMembers) {
-                if (member instanceof ClassMethodInfo method && method.function.getBody().isPresent()) {
-                    method.classInfo.typeInfo.getPendingMethods().add(method.name);
-                    variables.add(member);
-                }
-            }
-            while (variables.removeIf(member -> collectPendingMember(member, errors))) {
-                // Retry the dependent constants as their functions become available.
-            }
-            for (PendingMember member : pendingMembers) {
-                if (member instanceof ClassMethodInfo method) {
-                    method.classInfo.typeInfo.getPendingMethods().remove(method.name);
-                    List<MethodInfo> signatures = collectedMethodInfos.remove(method);
-                    if (signatures != null) {
-                        method.classInfo.typeInfo.getMethods().get(method.name).removeAll(signatures);
-                    }
-                }
-            }
-            declaredCounts.clear();
-            compiler.getMemory().getDefaultTypes().clear();
+        for (var pending : compiler.getTsInterfaceCollector().collectPendingInterfaces(declarations)) {
+            pendingMembers.add(new InterfaceInfo(new ClassInfo(null, pending.declaration().packageName(),
+                    pending.typeInfo(), null), pending));
         }
+        collectMembers(classInfos, pendingMembers);
     }
 
     /**
@@ -344,13 +340,17 @@ public final class ClassCollector {
     private void collectField(ClassFieldInfo field) throws Swc4jByteCodeCompilerException {
         FieldInfo fieldInfo = field.fieldInfo;
         JavaTypeInfo typeInfo = field.classInfo.typeInfo;
-        GenericTypeInfo.ElementType type = field.declaredType != null ? field.declaredType
+        GenericTypeInfo.ElementType type = field.isAnnotated()
+                ? compiler.getTypeResolver().toValueType(field.annotation)
                 : compiler.getTypeResolver().inferDeclaredType(
                 field.declaration, fieldInfo.initializer(), fieldInfo.isReadonly());
+        if (field.optional) {
+            type = compiler.getTypeResolver().toOptionalType(type);
+        }
         String descriptor = type.type();
         MemberResolver.ResolvedField inheritedField = fieldInfo.isStatic() || fieldInfo.access() == MemberAccess.PRIVATE
                 ? null : findDeclaredField(typeInfo, field.name);
-        if (field.declaredType == null && inheritedField != null && inheritedField.fieldInfo().descriptor() != null
+        if (!field.isAnnotated() && inheritedField != null && inheritedField.fieldInfo().descriptor() != null
                 && TypeConversionUtils.isNumericPrimitive(TypeConversionUtils.getPrimitiveType(descriptor))
                 && TypeConversionUtils.isNumericPrimitive(
                 TypeConversionUtils.getPrimitiveType(inheritedField.fieldInfo().descriptor()))) {
@@ -500,9 +500,17 @@ public final class ClassCollector {
                 }
             }
         }
-        // An overload signature has no code, only its implementation does
-        pendingMembers.removeIf(member -> member instanceof ClassMethodInfo method
-                && method.function.getBody().isEmpty() && !method.isAbstract);
+        // The field placeholders and the actual pending method list now take over.
+        classInfos.forEach(info -> info.typeInfo.getPendingMethods().clear());
+        pendingMembers.stream().filter(member -> member instanceof ClassMethodInfo method && method.classInfo.clazz == null)
+                .forEach(member -> member.classInfo().typeInfo.getPendingMethods().clear());
+        // Preserve source order even when a signature has to wait for a later declaration.
+        for (PendingMember member : pendingMembers) {
+            if (member instanceof ClassMethodInfo method && method.function.getBody().isEmpty() && !method.isAbstract) {
+                method.classInfo.typeInfo.getDeclaredOverloads()
+                        .computeIfAbsent(method.name, key -> new LinkedHashMap<>()).put(method.function, List.of());
+            }
+        }
         collectPendingMembers(pendingMembers);
     }
 
@@ -532,6 +540,13 @@ public final class ClassCollector {
                 !method.isStatic && isReturningThis(method.function), method.function.getTypeParams(),
                 method.function.getReturnType());
         JavaTypeInfo typeInfo = method.classInfo.typeInfo;
+        if (method.function.getBody().isEmpty() && !method.isAbstract) {
+            typeInfo.getDeclaredOverloads().get(method.name).put(method.function, methodInfos);
+            if (collectedMethodInfos.put(method, methodInfos) == null) {
+                typeInfo.getPendingMethods().remove(method.name);
+            }
+            return;
+        }
         String key = method.name;
         if (method.kind != Swc4jAstMethodKind.Method) {
             boolean isGetter = method.kind == Swc4jAstMethodKind.Getter;
@@ -565,30 +580,47 @@ public final class ClassCollector {
      * An implemented signature can require a fractional parameter even when its default is an integer literal.
      * Without an unambiguous signature, infer the type of the initializer as for a local variable.
      */
-    private void inferNumericDefaults(ClassMethodInfo method) {
-        if (method.isStatic || method.kind != Swc4jAstMethodKind.Method) {
+    private void inferNumericDefaults(ClassMethodInfo method) throws Swc4jByteCodeCompilerException {
+        JavaTypeInfo owner = method.classInfo.typeInfo;
+        if (method.isStatic || method.kind != Swc4jAstMethodKind.Method || owner.getParentTypeInfos().isEmpty()) {
             return;
         }
-        List<Swc4jAstParam> params = method.function.getParams();
+        List<ISwc4jAstPat> params = method.function.getParams().stream().map(Swc4jAstParam::getPat).toList();
+        List<GenericTypeInfo.ElementType> defaults = null;
+        MemberResolver resolver = compiler.getMemberResolver();
+        var receiver = new GenericTypeInfo.ElementType("L" + owner.getInternalName() + ";", null);
         for (int i = 0; i < params.size(); i++) {
-            if (!(params.get(i).getPat() instanceof Swc4jAstAssignPat pat)
-                    || compiler.getTypeResolver().getTypeAnn(pat.getLeft()).isPresent()
-                    || ConstantUtils.getNumber(pat.getRight()) == null) {
+            if (!(params.get(i) instanceof Swc4jAstAssignPat pat)
+                    || compiler.getTypeResolver().getTypeAnn(pat.getLeft()).isPresent()) {
                 continue;
             }
-            int index = i;
-            List<String> types = method.classInfo.typeInfo.getParentTypeInfos().stream()
-                    .filter(JavaTypeInfo::isInterface)
-                    .flatMap(parent -> compiler.getMemberResolver().getMethods(parent.getInternalName(), method.name).stream())
-                    .map(MemberResolver.ResolvedMethod::methodInfo)
-                    .filter(info -> !info.isStatic() && !info.isDefaultOverload())
-                    .map(info -> ScoreUtils.parseParameterDescriptors(info.descriptor()))
-                    .filter(descriptors -> descriptors.size() == params.size())
-                    .map(descriptors -> TypeConversionUtils.getPrimitiveType(descriptors.get(index)))
-                    .distinct().toList();
-            if (types.equals(List.of(ConstantJavaType.ABBR_DOUBLE))) {
-                compiler.getMemory().getDefaultTypes().put(pat,
-                        new GenericTypeInfo.ElementType(ConstantJavaType.ABBR_DOUBLE, null));
+            if (defaults == null) {
+                defaults = compiler.getVariableAnalyzer().inferParameterTypes(params);
+            }
+            String source = TypeConversionUtils.getPrimitiveType(defaults.get(i).type());
+            if (!TypeConversionUtils.isNumericPrimitive(source)) {
+                continue;
+            }
+            Set<String> types = new HashSet<>();
+            for (JavaTypeInfo parent : owner.getParentTypeInfos()) {
+                resolver.checkPendingMember(parent.getInternalName(), method.name);
+                for (var candidate : resolver.getMethods(parent.getInternalName(), method.name)) {
+                    MethodInfo info = candidate.methodInfo();
+                    List<String> descriptors = ScoreUtils.parseParameterDescriptors(info.descriptor());
+                    if (info.isStatic() || info.isDefaultOverload() || info.access() == MemberAccess.PRIVATE
+                            || descriptors.size() != params.size()) {
+                        continue;
+                    }
+                    var parameter = new GenericTypeInfo.ElementType(descriptors.get(i),
+                            info.signature().getParameterTypeInfo(i)).substitute(resolver.getTypeArguments(receiver, candidate.owner()));
+                    types.add(TypeConversionUtils.getPrimitiveType(parameter.type()));
+                }
+            }
+            if (types.size() == 1) {
+                String type = types.iterator().next();
+                if (TypeConversionUtils.isNumericPrimitive(type) && resolver.isConvertible(source, type)) {
+                    compiler.getMemory().getDefaultTypes().put(pat, new GenericTypeInfo.ElementType(type, null));
+                }
             }
         }
     }
@@ -632,6 +664,9 @@ public final class ClassCollector {
         errors.remove(member);
         boolean[] collected = {true};
         try {
+            if (member instanceof InterfaceInfo info) {
+                return compiler.getTsInterfaceCollector().collectPending(info.pending);
+            }
             inClass(member.classInfo(), () -> {
                 // A member does not see the local variables of another one
                 CompilationContext outerContext = compiler.getMemory().getCompilationContext();
@@ -664,6 +699,12 @@ public final class ClassCollector {
         return collected[0];
     }
 
+    /** Resolving one signature can unblock another even when the interface itself is still incomplete. */
+    private static int countPendingMembers(List<PendingMember> members) {
+        return members.stream().mapToInt(member ->
+                member instanceof InterfaceInfo info ? 1 + info.pending.elements().size() : 1).sum();
+    }
+
     /**
      * Collect the members whose types can depend on each other. The members with a type annotation come first. The type of
      * a recursive function is inferred without its recursive results first, and then until it does not change any more.
@@ -680,12 +721,14 @@ public final class ClassCollector {
         TypeResolver typeResolver = compiler.getTypeResolver();
         typeResolver.resetPendingTypes();
         for (boolean isAnnotated : new boolean[]{true, false}) {
-            int pendingCount;
+            int pendingCount = countPendingMembers(pendingMembers);
+            int previousCount;
             do {
-                pendingCount = pendingMembers.size();
+                previousCount = pendingCount;
                 pendingMembers.removeIf(member ->
                         (!isAnnotated || member.isAnnotated()) && collectPendingMember(member, errors));
-            } while (pendingMembers.size() < pendingCount);
+                pendingCount = countPendingMembers(pendingMembers);
+            } while (pendingCount < previousCount);
         }
         if (!pendingMembers.isEmpty()) {
             PendingMember member = pendingMembers.stream().filter(errors::containsKey).findFirst()
@@ -923,7 +966,7 @@ public final class ClassCollector {
     /**
      * A member whose type can depend on other members.
      */
-    private sealed interface PendingMember permits ClassFieldInfo, ClassMethodInfo, VariableInfo {
+    private sealed interface PendingMember permits ClassFieldInfo, ClassMethodInfo, InterfaceInfo, VariableInfo {
         ClassInfo classInfo();
 
         ISwc4jAst getAst();
@@ -946,7 +989,8 @@ public final class ClassCollector {
             String name,
             ISwc4jAst declaration,
             FieldInfo fieldInfo,
-            GenericTypeInfo.ElementType declaredType) implements PendingMember {
+            Optional<Swc4jAstTsTypeAnn> annotation,
+            boolean optional) implements PendingMember {
         @Override
         public ISwc4jAst getAst() {
             return declaration;
@@ -954,7 +998,7 @@ public final class ClassCollector {
 
         @Override
         public boolean isAnnotated() {
-            return declaredType != null;
+            return annotation.isPresent();
         }
 
         @Override
@@ -980,6 +1024,29 @@ public final class ClassCollector {
         @Override
         public boolean isAnnotated() {
             return function.getReturnType().isPresent() || kind == Swc4jAstMethodKind.Setter;
+        }
+    }
+
+    private record InterfaceInfo(ClassInfo classInfo, TsInterfaceCollector.PendingInterface pending)
+            implements PendingMember {
+        @Override
+        public ISwc4jAst getAst() {
+            return pending.declaration().decl();
+        }
+
+        @Override
+        public boolean isAnnotated() {
+            return true;
+        }
+
+        @Override
+        public boolean isStatic() {
+            return false;
+        }
+
+        @Override
+        public String name() {
+            return classInfo.typeInfo.getAlias();
         }
     }
 

@@ -549,7 +549,8 @@ public final class InterfaceAdapterResolver {
             return true;
         }
         List<String> candidateTypes = ScoreUtils.parseParameterDescriptors(candidate.descriptor());
-        if (candidate.isVarArgs() || candidateTypes.size() > paramTypes.size()) {
+        if (candidate.isVarArgs() || candidateTypes.size() > paramTypes.size()
+                || candidate.isDefaultOverload() && candidateTypes.size() < paramTypes.size()) {
             return false;
         }
         for (int i = 0; i < candidateTypes.size(); i++) {

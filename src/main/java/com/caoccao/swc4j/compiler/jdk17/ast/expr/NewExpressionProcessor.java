@@ -19,7 +19,6 @@ package com.caoccao.swc4j.compiler.jdk17.ast.expr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstClassExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstNewExpr;
 import com.caoccao.swc4j.ast.interfaces.ISwc4jAstExpr;
-import com.caoccao.swc4j.ast.interfaces.ISwc4jAstTsType;
 import com.caoccao.swc4j.ast.ts.Swc4jAstTsTypeParam;
 import com.caoccao.swc4j.compiler.ByteCodeCompiler;
 import com.caoccao.swc4j.compiler.asm.ClassWriter;
@@ -126,13 +125,17 @@ public final class NewExpressionProcessor extends BaseAstProcessor<Swc4jAstNewEx
                     compiler, newExpr.getArgs().orElse(List.of()), "constructor calls");
             MemberResolver.ResolvedMethod constructor =
                     CallUtils.findConstructor(compiler, newExpr, internalName, args, false);
-            Map<Object, GenericTypeInfo.ElementType> types = CallUtils.inferTypeArguments(
-                    compiler, typeInfo.getTypeParams(), constructor.methodInfo(), args, Map.of());
+            // Keep the subclass variables in inherited constructor parameter types until the call supplies them.
             for (Swc4jAstTsTypeParam typeParam : typeInfo.getTypeParams()) {
-                // A type parameter without a known type stands for itself
-                typeArguments.add(types.getOrDefault(typeParam, new GenericTypeInfo.ElementType(
-                        ConstantJavaType.LJAVA_LANG_OBJECT, GenericTypeInfo.ofVariable(typeParam, () -> null))));
+                typeArguments.add(new GenericTypeInfo.ElementType(
+                        ConstantJavaType.LJAVA_LANG_OBJECT, GenericTypeInfo.ofVariable(typeParam, () -> null)));
             }
+            var receiver = new GenericTypeInfo.ElementType(type, GenericTypeInfo.ofClass(typeArguments));
+            Map<Object, GenericTypeInfo.ElementType> inherited =
+                    compiler.getMemberResolver().getConstructorTypeArguments(receiver, internalName);
+            Map<Object, GenericTypeInfo.ElementType> types = CallUtils.inferTypeArguments(
+                    compiler, typeInfo.getTypeParams(), constructor.methodInfo(), args, inherited);
+            typeArguments.replaceAll(argument -> argument.substitute(types));
         }
         // The values of a Java class have the methods of Java
         return new GenericTypeInfo.ElementType(

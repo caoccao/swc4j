@@ -107,12 +107,28 @@ public final class TsInterfaceCollector {
     }
 
     /**
+     * Collect interfaces when all external dependencies are already available.
+     *
+     * @param declarations the declarations of the program
+     * @throws Swc4jByteCodeCompilerException if the interface depends on an unresolved type
+     */
+    public void collect(List<DeclarationCollector.Declaration> declarations) throws Swc4jByteCodeCompilerException {
+        List<PendingInterface> pending = collectPendingInterfaces(declarations);
+        if (!pending.isEmpty()) {
+            var entry = pending.get(0);
+            throw getException(entry.declaration.decl(), "Cannot resolve the members of " + entry.typeInfo.getAlias());
+        }
+    }
+
+    /**
      * Collect the interfaces.
      *
      * @param declarations the declarations of the program
+     * @return interfaces that still depend on unresolved members
      * @throws Swc4jByteCodeCompilerException the swc4j byte code compiler exception
      */
-    public void collect(List<DeclarationCollector.Declaration> declarations) throws Swc4jByteCodeCompilerException {
+    List<PendingInterface> collectPendingInterfaces(List<DeclarationCollector.Declaration> declarations)
+            throws Swc4jByteCodeCompilerException {
         Map<Swc4jAstTsInterfaceDecl, JavaTypeInfo> typeInfos = new LinkedHashMap<>();
         for (DeclarationCollector.Declaration declaration : declarations) {
             if (declaration.decl() instanceof Swc4jAstTsInterfaceDecl interfaceDecl && !interfaceDecl.isDeclare()) {
@@ -147,12 +163,27 @@ public final class TsInterfaceCollector {
                 pendingInterfaces.put(typeInfos.get(interfaceDecl), declaration);
             }
         }
+        List<PendingInterface> ordered = new ArrayList<>();
         for (JavaTypeInfo typeInfo : typeInfos.values()) {
-            collectMembers(typeInfo, pendingInterfaces);
+            collectMembers(typeInfo, pendingInterfaces, ordered);
         }
-        for (JavaTypeInfo typeInfo : typeInfos.values()) {
-            registerFunctionalInterface(typeInfo);
-        }
+        // Resolve forward references between interfaces before waiting on other declarations.
+        boolean progress;
+        do {
+            progress = false;
+            var iterator = ordered.iterator();
+            while (iterator.hasNext()) {
+                var entry = iterator.next();
+                int count = entry.elements.size();
+                if (collectPending(entry)) {
+                    iterator.remove();
+                    progress = true;
+                } else if (entry.elements.size() < count) {
+                    progress = true;
+                }
+            }
+        } while (progress && !ordered.isEmpty());
+        return ordered;
     }
 
     /**
@@ -211,16 +242,70 @@ public final class TsInterfaceCollector {
      * Collect the members of an interface after the ones of its parents, whose accessors have their names already.
      */
     private void collectMembers(
-            JavaTypeInfo typeInfo, Map<JavaTypeInfo, DeclarationCollector.Declaration> pendingInterfaces)
+            JavaTypeInfo typeInfo, Map<JavaTypeInfo, DeclarationCollector.Declaration> pendingInterfaces,
+            List<PendingInterface> ordered)
             throws Swc4jByteCodeCompilerException {
         DeclarationCollector.Declaration declaration = pendingInterfaces.remove(typeInfo);
         if (declaration != null) {
             for (JavaTypeInfo parentTypeInfo : typeInfo.getParentTypeInfos()) {
-                collectMembers(parentTypeInfo, pendingInterfaces);
+                collectMembers(parentTypeInfo, pendingInterfaces, ordered);
             }
-            collectInterface(
-                    declaration, (Swc4jAstTsInterfaceDecl) declaration.decl(), typeInfo, this::processMembers);
+            collectInterface(declaration, (Swc4jAstTsInterfaceDecl) declaration.decl(), typeInfo, (decl, owner) -> {
+                var elements = new LinkedHashMap<ISwc4jAstTsTypeElement, String>();
+                for (var element : decl.getBody().getBody()) {
+                    String name = getMemberName(element);
+                    if (name != null) {
+                        owner.getPendingMethods().add(name);
+                    }
+                    elements.put(element, name);
+                }
+                ordered.add(new PendingInterface(declaration, owner, elements));
+            });
         }
+    }
+
+    private String getMemberName(ISwc4jAstTsTypeElement element) throws Swc4jByteCodeCompilerException {
+        if (element instanceof Swc4jAstTsMethodSignature method) {
+            return AstUtils.extractSignatureName(compiler, method.getKey());
+        }
+        if (element instanceof Swc4jAstTsPropertySignature property) {
+            return AstUtils.extractSignatureName(compiler, property.getKey());
+        }
+        if (element instanceof Swc4jAstTsGetterSignature getter) {
+            return AstUtils.extractSignatureName(compiler, getter.getKey());
+        }
+        if (element instanceof Swc4jAstTsSetterSignature setter) {
+            return AstUtils.extractSignatureName(compiler, setter.getKey());
+        }
+        return null;
+    }
+
+    /** Retry only the signatures whose dependencies were unavailable in an earlier round. */
+    boolean collectPending(PendingInterface entry) throws Swc4jByteCodeCompilerException {
+        collectInterface(entry.declaration, (Swc4jAstTsInterfaceDecl) entry.declaration.decl(), entry.typeInfo,
+                (decl, typeInfo) -> {
+                    var iterator = entry.elements.entrySet().iterator();
+                    while (iterator.hasNext()) {
+                        var element = iterator.next();
+                        try {
+                            processMember(element.getKey(), element.getValue(), typeInfo);
+                            typeInfo.getPendingMethods().remove(element.getValue());
+                            iterator.remove();
+                        } catch (PendingTypeException ignored) {
+                            // Continue with independent signatures, including those of the same interface.
+                        }
+                    }
+                });
+        if (!entry.elements.isEmpty() || entry.typeInfo.getParentTypeInfos().stream()
+                .anyMatch(parent -> !parent.getPendingMethods().isEmpty())) {
+            return false;
+        }
+        registerFunctionalInterface(entry.typeInfo);
+        return true;
+    }
+
+    record PendingInterface(DeclarationCollector.Declaration declaration, JavaTypeInfo typeInfo,
+                            Map<ISwc4jAstTsTypeElement, String> elements) {
     }
 
     private Swc4jByteCodeCompilerException getException(ISwc4jAst ast, String message) {
@@ -274,33 +359,30 @@ public final class TsInterfaceCollector {
         typeInfo.addProperty(JavaTypeInfo.INDEX_PROPERTY, new PropertyInfo(getter, setter));
     }
 
-    private void processMembers(Swc4jAstTsInterfaceDecl interfaceDecl, JavaTypeInfo typeInfo)
+    private void processMember(ISwc4jAstTsTypeElement element, String name, JavaTypeInfo typeInfo)
             throws Swc4jByteCodeCompilerException {
-        for (ISwc4jAstTsTypeElement element : interfaceDecl.getBody().getBody()) {
-            if (element instanceof Swc4jAstTsPropertySignature property) {
-                String name = AstUtils.extractSignatureName(compiler, property.getKey());
-                processGetter(name, property.getTypeAnn(), property.isOptional(), typeInfo);
-                if (!property.isReadonly()) {
-                    processSetter(name, property.getTypeAnn(), property.isOptional(), typeInfo);
-                }
-            } else if (element instanceof Swc4jAstTsMethodSignature method) {
-                processSignature(AstUtils.extractSignatureName(compiler, method.getKey()), method.getTypeParams(), method.getParams(),
-                        method.getTypeAnn(), ConstantJavaType.ABBR_VOID, method.isOptional(), typeInfo);
-            } else if (element instanceof Swc4jAstTsGetterSignature getter) {
-                processGetter(AstUtils.extractSignatureName(compiler, getter.getKey()), getter.getTypeAnn(), false, typeInfo);
-            } else if (element instanceof Swc4jAstTsSetterSignature setter) {
-                processSetter(AstUtils.extractSignatureName(compiler, setter.getKey()), compiler.getTypeResolver().getTypeAnn(
-                        (ISwc4jAstPat) setter.getParam()), false, typeInfo);
-            } else if (element instanceof Swc4jAstTsIndexSignature indexSignature) {
-                processIndexSignature(indexSignature, typeInfo);
-            } else if (element instanceof Swc4jAstTsCallSignatureDecl callSignature) {
-                typeInfo.setFunction(true);
-                processSignature("call", callSignature.getTypeParams(), callSignature.getParams(),
-                        callSignature.getTypeAnn(), ConstantJavaType.ABBR_VOID, false, typeInfo);
-            } else if (element instanceof Swc4jAstTsConstructSignatureDecl constructSignature) {
-                processSignature("create", constructSignature.getTypeParams(), constructSignature.getParams(),
-                        constructSignature.getTypeAnn(), ConstantJavaType.LJAVA_LANG_OBJECT, false, typeInfo);
+        if (element instanceof Swc4jAstTsPropertySignature property) {
+            processGetter(name, property.getTypeAnn(), property.isOptional(), typeInfo);
+            if (!property.isReadonly()) {
+                processSetter(name, property.getTypeAnn(), property.isOptional(), typeInfo);
             }
+        } else if (element instanceof Swc4jAstTsMethodSignature method) {
+            processSignature(name, method.getTypeParams(), method.getParams(),
+                    method.getTypeAnn(), ConstantJavaType.ABBR_VOID, method.isOptional(), typeInfo);
+        } else if (element instanceof Swc4jAstTsGetterSignature getter) {
+            processGetter(name, getter.getTypeAnn(), false, typeInfo);
+        } else if (element instanceof Swc4jAstTsSetterSignature setter) {
+            processSetter(name, compiler.getTypeResolver().getTypeAnn(
+                    (ISwc4jAstPat) setter.getParam()), false, typeInfo);
+        } else if (element instanceof Swc4jAstTsIndexSignature indexSignature) {
+            processIndexSignature(indexSignature, typeInfo);
+        } else if (element instanceof Swc4jAstTsCallSignatureDecl callSignature) {
+            typeInfo.setFunction(true);
+            processSignature("call", callSignature.getTypeParams(), callSignature.getParams(),
+                    callSignature.getTypeAnn(), ConstantJavaType.ABBR_VOID, false, typeInfo);
+        } else if (element instanceof Swc4jAstTsConstructSignatureDecl constructSignature) {
+            processSignature("create", constructSignature.getTypeParams(), constructSignature.getParams(),
+                    constructSignature.getTypeAnn(), ConstantJavaType.LJAVA_LANG_OBJECT, false, typeInfo);
         }
     }
 

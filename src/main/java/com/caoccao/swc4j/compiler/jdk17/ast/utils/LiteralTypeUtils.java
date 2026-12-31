@@ -23,7 +23,6 @@ import com.caoccao.swc4j.ast.clazz.Swc4jAstSetterProp;
 import com.caoccao.swc4j.ast.expr.Swc4jAstCondExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstExprOrSpread;
 import com.caoccao.swc4j.ast.expr.Swc4jAstIdent;
-import com.caoccao.swc4j.ast.expr.Swc4jAstMemberExpr;
 import com.caoccao.swc4j.ast.expr.Swc4jAstSpreadElement;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstArrayLit;
 import com.caoccao.swc4j.ast.expr.lit.Swc4jAstNull;
@@ -552,6 +551,9 @@ public final class LiteralTypeUtils {
         if (members != null && targetTypeInfo != null && targetTypeInfo.isRecord()) {
             return members.values().stream().allMatch(
                     memberType -> isFittingType(compiler, memberType, targetTypeInfo.getElementType(), comparedTypes));
+        }
+        if (compiler.getMemberResolver().isNumericWidening(type.type(), targetType.type())) {
+            return true;
         }
         return compiler.getMemberResolver().isConvertible(type.type(), targetType.type())
                 || compiler.getInterfaceAdapterResolver().isAdaptable(type.type(), targetType.type())

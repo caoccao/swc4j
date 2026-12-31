@@ -140,10 +140,21 @@ public final class GenericTypeInfo {
      * Create the information of a type that has the members of several types.
      *
      * @param types the types, the first one is the type of the value in the class file
+     * @param resolver the operation that combines the members after substitution
      * @return the information
      */
+    public static GenericTypeInfo ofIntersection(List<ElementType> types, BinaryOperator<ElementType> resolver) {
+        return new GenericTypeInfo(Kind.INTERSECTION, null, null, () -> List.copyOf(types), null, Set::of, resolver, Traits.NONE);
+    }
+
+    /**
+     * Create an intersection whose member types are already known.
+     *
+     * @param types the intersected types
+     * @return the intersection
+     */
     public static GenericTypeInfo ofIntersection(List<ElementType> types) {
-        return new GenericTypeInfo(Kind.INTERSECTION, null, null, () -> List.copyOf(types), null);
+        return ofIntersection(types, null);
     }
 
     /**
@@ -299,6 +310,13 @@ public final class GenericTypeInfo {
     public ElementType getElementType() {
         GenericTypeInfo typeInfo = resolve();
         List<ElementType> types = typeInfo.elementTypes.get();
+        if (typeInfo.kind == Kind.TUPLE && typeInfo.traits.isReadonly && !types.isEmpty()
+                && types.stream().allMatch(item -> ConstantJavaType.LJAVA_LANG_STRING.equals(item.type())
+                && item.genericTypeInfo() != null && item.genericTypeInfo().getLiterals() != null)) {
+            Set<Object> keys = new HashSet<>();
+            types.forEach(item -> keys.addAll(item.genericTypeInfo().getLiterals()));
+            return new ElementType(ConstantJavaType.LJAVA_LANG_STRING, ofLiterals(keys));
+        }
         return switch (typeInfo.kind) {
             case ARRAY, RECORD -> types.get(0);
             case TUPLE -> !types.isEmpty() && types.stream().allMatch(type -> Objects.equals(type.type(), types.get(0).type())
@@ -600,7 +618,7 @@ public final class GenericTypeInfo {
             ElementType typeArgument = typeArguments.get(key);
             return typeArgument == null ? this : typeArgument.genericTypeInfo();
         }
-        if (kind == Kind.INDEXED_ACCESS) {
+        if (resolver != null) {
             return ElementType.OBJECT.withTypeInfo(this).substitute(typeArguments).genericTypeInfo();
         }
         Supplier<List<ElementType>> types = () -> elementTypes.get().stream()
@@ -789,6 +807,9 @@ public final class GenericTypeInfo {
          */
         public static final ElementType OBJECT = new ElementType(ConstantJavaType.LJAVA_LANG_OBJECT, null);
 
+        /** The JVM result of a function whose only possible value is null. */
+        public static final ElementType NULL_RESULT = OBJECT.withTypeInfo(ofLiterals(Set.of()).asNullable());
+
         /**
          * Get the type descriptor of an element in a list or a map, which holds objects only.
          *
@@ -823,12 +844,12 @@ public final class GenericTypeInfo {
             if (variable != null) {
                 return typeArguments.getOrDefault(variable, this);
             }
-            if (genericTypeInfo.kind == Kind.INDEXED_ACCESS) {
+            if (genericTypeInfo.resolver != null) {
                 List<ElementType> types = genericTypeInfo.elementTypes.get();
                 List<ElementType> substitutedTypes =
                         types.stream().map(elementType -> elementType.substitute(typeArguments)).toList();
                 return substitutedTypes.equals(types)
-                        ? this : genericTypeInfo.resolver.apply(substitutedTypes.get(0), substitutedTypes.get(1));
+                        ? this : substitutedTypes.stream().reduce(genericTypeInfo.resolver).orElse(this);
             }
             GenericTypeInfo typeInfo = genericTypeInfo.substitute(typeArguments);
             return typeInfo == genericTypeInfo ? this : new ElementType(type, typeInfo);

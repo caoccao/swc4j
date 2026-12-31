@@ -24,6 +24,7 @@ import com.caoccao.swc4j.compiler.constants.ConstantJavaType;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ArithmeticUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.CallUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ClassHierarchyUtils;
+import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralTypeUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.LiteralUtils;
 import com.caoccao.swc4j.compiler.jdk17.ast.utils.ValueConversionUtils;
 import com.caoccao.swc4j.compiler.memory.FieldInfo;
@@ -406,7 +407,48 @@ public final class MemberResolver {
     public ResolvedMethod findMethod(
             ISwc4jAst ast, String owner, String name, List<Argument> args, String receiverType)
             throws Swc4jByteCodeCompilerException {
-        return select(ast, getMethods(owner, name), name, args, receiverType);
+        ResolvedMethod method = select(ast, getMethods(owner, name), name, args, receiverType);
+        if (method == null) {
+            return null;
+        }
+        JavaTypeInfo typeInfo = compiler.getMemory().getScopedJavaTypeRegistry().resolveByInternalName(method.owner());
+        var declarations = typeInfo == null ? null : typeInfo.getDeclaredOverloads().get(name);
+        if (declarations == null) {
+            return method;
+        }
+        // Only a declared signature is visible to the caller. The implementation supplies the JVM descriptor.
+        boolean hasDeclarations = false;
+        for (var overloads : declarations.values()) {
+            if (overloads.isEmpty()) {
+                throw new PendingTypeException(name);
+            }
+            for (MethodInfo signature : overloads) {
+                if (signature.isStatic() != method.methodInfo().isStatic()) {
+                    continue;
+                }
+                hasDeclarations = true;
+                if (getPhase(signature, args) != PHASE_NONE && acceptsLiterals(signature, args)) {
+                    return new ResolvedMethod(method.owner(), method.methodInfo(), method.isInterface(), signature);
+                }
+            }
+        }
+        if (hasDeclarations) {
+            throw getException(ast, "No overload of " + name + " accepts these arguments");
+        }
+        return method;
+    }
+
+    private boolean acceptsLiterals(MethodInfo signature, List<Argument> args) throws Swc4jByteCodeCompilerException {
+        List<String> types = ScoreUtils.parseParameterDescriptors(signature.descriptor());
+        for (int i = 0; i < Math.min(args.size(), types.size()); i++) {
+            GenericTypeInfo info = signature.signature().getParameterTypeInfo(i);
+            if (args.get(i).expr() != null && info != null && info.getLiterals() != null
+                    && !LiteralTypeUtils.isFitting(compiler, args.get(i).expr(),
+                    new GenericTypeInfo.ElementType(types.get(i), info))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private ResolvedProperty findProperty(String owner, String name, Set<String> visited) {
@@ -782,6 +824,20 @@ public final class MemberResolver {
     }
 
     /**
+     * Check whether a list element can be converted to another numeric type after unboxing.
+     *
+     * @param source the actual descriptor
+     * @param target the expected descriptor
+     * @return true if both are numeric and the conversion preserves or widens the primitive type
+     */
+    public boolean isNumericWidening(String source, String target) {
+        String from = TypeConversionUtils.getPrimitiveType(source);
+        String to = TypeConversionUtils.getPrimitiveType(target);
+        return TypeConversionUtils.isNumericPrimitive(from) && TypeConversionUtils.isNumericPrimitive(to)
+                && isConvertible(from, to);
+    }
+
+    /**
      * Check if a method can use a value of a type as a parameter of another type, possibly after a cast.
      *
      * @param fromType the type descriptor of the value
@@ -961,8 +1017,19 @@ public final class MemberResolver {
      * @param owner       the internal name of the class that has the method
      * @param methodInfo  the method
      * @param isInterface true if the owner is an interface
+     * @param declaration the signature visible to the caller
      */
-    public record ResolvedMethod(String owner, MethodInfo methodInfo, boolean isInterface) {
+    public record ResolvedMethod(String owner, MethodInfo methodInfo, boolean isInterface, MethodInfo declaration) {
+        /**
+         * Resolve a method that supplies its own call signature.
+         *
+         * @param owner the declaring class
+         * @param methodInfo the implementation
+         * @param isInterface true for an interface invocation
+         */
+        public ResolvedMethod(String owner, MethodInfo methodInfo, boolean isInterface) {
+            this(owner, methodInfo, isInterface, methodInfo);
+        }
     }
 
     /**

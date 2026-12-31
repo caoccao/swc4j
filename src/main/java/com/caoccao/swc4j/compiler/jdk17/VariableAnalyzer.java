@@ -658,6 +658,7 @@ public final class VariableAnalyzer {
                 types.add(type);
                 if (hasDefaults) {
                     analyzeParameter(pat, type, getLocalVariableTable().allocateTemporary(type.type()));
+                    declareParameterNames(pat, type);
                 }
             }
         } finally {

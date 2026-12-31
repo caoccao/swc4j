@@ -151,4 +151,33 @@ public final class ErrorApiUtils {
     public static boolean isJsError(String internalName) {
         return internalName.startsWith("com/caoccao/swc4j/exceptions/Js");
     }
+
+    private static JsError writable(Throwable throwable) throws JsTypeError {
+        if (throwable instanceof JsError error) {
+            return error;
+        }
+        throw new JsTypeError("Cannot change the properties of a Java exception");
+    }
+
+    /**
+     * Set the message of a writable JavaScript error.
+     *
+     * @param throwable the error
+     * @param message the new message
+     * @throws JsTypeError if the error is a Java exception
+     */
+    public static void setMessage(Throwable throwable, String message) throws JsTypeError {
+        writable(throwable).setMessage(message);
+    }
+
+    /**
+     * Set the name of a writable JavaScript error.
+     *
+     * @param throwable the error
+     * @param name the new name
+     * @throws JsTypeError if the error is a Java exception
+     */
+    public static void setName(Throwable throwable, String name) throws JsTypeError {
+        writable(throwable).setName(name);
+    }
 }

@@ -241,8 +241,9 @@ public final class FunctionTypeResolver {
             MemberResolver.ResolvedMethod method = compiler.getMemberResolver().findMethod(
                     reference.expr(), reference.owner(), reference.name(),
                     paramTypes.stream().map(Argument::ofType).toList(), null);
-            if (method != null && method.methodInfo().isStatic() && ForwardingUtils.isForwardable(
-                    compiler, paramTypes, samInfo.returnType(), method.methodInfo())) {
+            if (method != null && method.methodInfo().isStatic()
+                    && (count == samInfo.paramTypes().size() || !method.methodInfo().isDefaultOverload())
+                    && ForwardingUtils.isForwardable(compiler, paramTypes, samInfo.returnType(), method.methodInfo())) {
                 return method;
             }
         }
@@ -655,6 +656,26 @@ public final class FunctionTypeResolver {
         GenericTypeInfo.ElementType functionType = getFunctionType(methodInfo.withDescriptor(
                 "(" + String.join("", types) + ")" + methodInfo.returnType()));
         return functionType.withTypeInfo(functionType.genericTypeInfo().withRequiredParameterCount(requiredCount));
+    }
+
+    /**
+     * Check an annotated callback parameter against the argument supplied at the call site.
+     *
+     * @param ast the callback or the annotated parameter
+     * @param source the descriptor of the value supplied by the caller
+     * @param target the descriptor of the declared parameter
+     * @throws Swc4jByteCodeCompilerException if the conversion would narrow or reject the argument
+     */
+    public void checkCallbackParameter(ISwc4jAst ast, String source, String target)
+            throws Swc4jByteCodeCompilerException {
+        if (source != null && !ConstantJavaType.LJAVA_LANG_OBJECT.equals(source)
+                && !ConstantJavaType.LJAVA_LANG_NUMBER.equals(source)
+                && !compiler.getMemberResolver().isConvertible(source, target)
+                && !compiler.getMemberResolver().isNumericWidening(source, target)
+                && !compiler.getInterfaceAdapterResolver().isStructurallyConvertible(source, target)) {
+            throw getException(ast, "The callback parameter of type " + TypeConversionUtils.descriptorToTypeName(target)
+                    + " cannot accept " + TypeConversionUtils.descriptorToTypeName(source));
+        }
     }
 
     private ScopedFunctionalInterfaceRegistry.SamMethodInfo getSamInfo(String type) {

@@ -358,6 +358,13 @@ public final class TypeGuardUtils {
         return types;
     }
 
+    private static boolean declares(ByteCodeCompiler compiler, ISwc4jAst ast, List<String> path) {
+        if (ast instanceof Swc4jAstVarDeclarator declarator) {
+            return isTarget(compiler, declarator.getName(), path.subList(0, 1));
+        }
+        return ast.getChildNodes().stream().anyMatch(child -> declares(compiler, child, path));
+    }
+
     private static void forgetChanges(
             ByteCodeCompiler compiler, ISwc4jAst ast, Map<List<Object>, TypeNarrowing.NarrowedType> types) {
         if (!types.isEmpty()) {
@@ -498,7 +505,8 @@ public final class TypeGuardUtils {
                     return false;
                 }
                 // The last evaluation follows the assignments in the body.
-                enter(compiler, condition, false);
+                enter(compiler, condition, false, path -> declares(compiler, stmt, path)
+                        || isAssigned(compiler, condition, path));
                 return true;
             }
             enter(compiler, types -> {
@@ -516,7 +524,7 @@ public final class TypeGuardUtils {
                 if (stmt instanceof Swc4jAstTryStmt attempt && attempt.getFinalizer().isPresent()) {
                     forgetChanges(compiler, attempt.getFinalizer().get(), types);
                 }
-            }, path -> false);
+            }, path -> declares(compiler, stmt, path));
             return true;
         }
         Boolean outcome = ControlFlowUtils.getOutcomeAfter(compiler, stmt);

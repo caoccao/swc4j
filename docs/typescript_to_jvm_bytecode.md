@@ -42,9 +42,10 @@ This feature provides a compiler that:
 **Functions:**
 - Standalone functions (compiled to static methods in a default `$` class), which other functions and classes can call by name
 - Method parameters with type annotations
-- Default and optional parameters (compiled to method overloads). An unannotated parameter takes its type from the default value. When no other type is specified, `n = 2` gives `int` and `n = 2.0` gives `number`. Use `n: number = 2` to accept fractions with an integer default. A default value can use the parameters before it, and `undefined` selects it, also if a variable is only `undefined` at runtime, and in calls of functions in variables. `null` only selects it if the type of the parameter does not contain `null`. A parameter with a default value can precede required ones. A declared overload wins over a compiled one
+- Default and optional parameters (compiled to method overloads). An unannotated numeric parameter can take its type from a matching inherited signature. Otherwise its default value determines the type. When no other type is specified, `n = 2` gives `int` and `n = 2.0` gives `number`. With `n = 2`, even `n += 1.5` stores an integer. Use `n: number = 2` to accept fractions or keep fractional results. A default value can use the parameters before it, and `undefined` selects it, also if a variable is only `undefined` at runtime, and in calls of functions in variables. `null` only selects it if the type of the parameter does not contain `null`. A parameter with a default value can precede required ones. A declared overload wins over a compiled one
 - Rest parameters, which are lists unless they are declared as a Java array such as `...a: int[]`, and destructured parameters
-- Overloads are selected as in Java: conversions without boxing first, then with boxing, then rest parameters. If the type of an argument is only known at runtime and several overloads fit, the call is an error and needs a cast
+- For TypeScript overload declarations followed by one implementation, the first matching declaration supplies the callback parameter types and the result type. A call must match a declaration.
+- For methods with separate implementations the compiler tries conversions without boxing first, then with boxing, then rest parameters. If the type of an argument is only known at runtime and several overloads fit, the call is an error and needs a cast
 - Variables and constants at the top level or in a namespace (compiled to static fields of the class `$`)
 - Recursion and mutual recursion, also without a return type if one `return` does not depend on the function itself
 - Arrow functions and closures, which share the captured variables and parameters with their surroundings. Each iteration of a loop has variables of its own. A function can use constants and functions that the block declares after it
@@ -58,7 +59,7 @@ This feature provides a compiler that:
 - Explicit type annotations with Java types
 - Primitive types and wrapper types (boxing/unboxing)
 - Type aliases (`type MyInt = int`, also for arrays, functions and with type parameters, or via `typeAliasMap`)
-- `keyof T`, `T[K]`, `typeof x` and members of an enum as types
+- `keyof T`, `T[K]`, `typeof x`, qualified queries such as `typeof config.db` and members of an enum as types. An integer index type such as `int` selects the element type of a tuple.
 - Import Java types with `import { ArrayList } from 'java.util'` or `import { ArrayList as List } from 'java.util'`. Default imports and `import *` are not supported
 - `as` type assertions, `as const`, whose lists and objects cannot be changed, and `satisfies`, which checks a value and gives types to the elements and the parameters of a literal. In a union, the type that fits the literal decides
 
@@ -66,7 +67,7 @@ This feature provides a compiler that:
 - `if` / `else if` / `else`
 - `while` and `do-while` loops
 - `for` loops (C-style, `for-in`, `for-of`). `for-of` accepts every `Iterable`, maps, arrays and strings
-- `switch` statements with numbers, `bigint` values, strings, booleans, enum members, `null` and the constants of Java enums, also with labels of several types and with constants as labels. All clauses share one scope. If the clauses cover all members of an enum or a union, including `null` if the type contains it, and leave the function, no `return` is necessary after them
+- `switch` statements with numbers, `bigint` values, strings, booleans, enum members, `null` and the constants of Java enums, also with labels of several types. Labels must be constant. Typed constants, static readonly fields with constant initializers, properties of `as const` objects and Java compile-time constants are supported. All clauses share one scope. If the clauses cover all members of an enum or a union, including `null` if the type contains it, and leave the function, no `return` is necessary after them
 - `try` / `catch` / `finally`. The type of a `catch` clause is a `Throwable`, `any` or `unknown`
 - `break` and `continue`, also with several labels
 - `throw`
@@ -120,7 +121,7 @@ This feature provides a compiler that:
 - No async/await and no generators
 - No function or class declarations inside functions. Use an arrow function or move the declaration outside the function
 - Limited generic type parameter support at runtime (type erasure)
-- No conditional types and no utility types such as `Partial<T>` and `Pick<T, K>`. The members of a mapped type are not known
+- No conditional types and no utility types such as `Partial<T>` and `Pick<T, K>`. The compiler also lacks the TypeScript built-ins `ReadonlyArray<T>`, `Readonly<T>`, `Iterable<T>`, `ArrayLike<T>` and `Function`. The members of a mapped type are not known
 - Statements outside of functions and classes are not supported, except declarations
 - A method of a value whose type is not known can only be called after a cast. Its members can be read and written. A member that an instance does not have is `undefined`, but it cannot be created unless the class has an index signature
 - An integer literal is an `int`, also for a variable without a declared type. `5 / 2` is `2`, but `5.0 / 2` is `2.5`, and `h >>> 0` does not change an `int`. Declare the type `number` to calculate as in JavaScript
@@ -381,7 +382,7 @@ Specialized processors for each AST node type:
 
 **Objects:** An object literal without an interface type is a `LinkedHashMap`. Its keys are strings, and `Record<number, V>` has numbers as keys, which `o[1]` and `o["1"]` both find. Enum keys use their underlying string or number. An existing object or a parsed JSON object used as a numeric record keeps its identity. Reads, writes and deletion also recognize its string keys. Numeric records keep their key type when empty and treat both signs of zero as one key. `for-in` and `JSON.stringify()` write integer keys first, as in JavaScript. Spreads, `for-in` and `JSON.stringify()` use the public fields of an instance, but no accessors and no methods. Spread and object rest copy enumerable indexes of lists and strings. They read each member once in key order and skip keys deleted before their turn. A later member replaces an earlier one. The copy keeps extra members even when its interface does not declare them. `JSON.stringify()` calls `toJSON(key)` if the object has this method, before the replacer gets the value. A list as the replacer selects the members and their order. Returning `undefined` from a replacer writes `null` for that property because the two values share one representation. A function at the root produces the text `"undefined"`. Members are read as soon as they are written, and the ones that are left out are not read. Optional properties appear in creation order. An absent optional property is skipped and `in` returns false. Assigning explicit `null` to a nullable optional property creates it. The fields of a class always exist, so `undefined` is written as `null`.
 
-**Errors:** `new Error("m")` creates a `JsError`, whose `name` and `message` can be assigned. Exceptions of the JVM are errors, too: `e instanceof Error` is true for them, a `NullPointerException` and a `ClassCastException` are a `TypeError`, and an `ArithmeticException` is a `RangeError`. `JSON.parse()` throws a `SyntaxError`.
+**Errors:** `new Error("m")` creates a `JsError`, whose `name` and `message` can be assigned. An `Error` annotation or cast accepts a JVM exception, and `e instanceof Error` is true for it. Reading its `name` and `message` works. Assigning either property on a JVM exception throws a `TypeError`. A `NullPointerException` and a `ClassCastException` are a `TypeError`, and an `ArithmeticException` is a `RangeError`. `JSON.parse()` throws a `SyntaxError`.
 
 **Lists:** An array literal without an array type is an `ArrayList`. As in JavaScript, reading an absent element and removing from an empty list return `null`, and setting an element or `length` after the end fills the gap with `null`. A `length` that is negative or no integer throws a `RangeError`. `in` finds the indexes, `length` and the methods of a list, and `l["1"]` is an element, but `l["01"]` is not. An empty element, e.g. in `[1, , 3]`, is `null`. The callbacks of `map()`, `filter()`, `reduce()` and other methods can take the index and the list, and the result of a predicate can have any type. An out-of-range index in `with()` throws a `RangeError`. Writing a non-index list property other than `length` or deleting `length` throws a `TypeError`. A tuple initializer must fit the declared length. Reading a required tuple position removed by a list operation throws a `RangeError`. The size of a Java array such as `int[]` is fixed.
 

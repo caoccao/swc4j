@@ -511,6 +511,17 @@ public class TestByteCodeCompilerCollections extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testDestructureNumericRecordKey(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const r: Record<Object, String> = { 5: "a" };
+                  const { 5: text } = r;
+                  return text.toUpperCase();
+                }""")).isEqualTo("A");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testDestructuredCollections(JdkVersion jdkVersion) throws Exception {
         Assertions.assertThat(run(jdkVersion, "$", """
                 class P {
@@ -1325,6 +1336,29 @@ public class TestByteCodeCompilerCollections extends BaseTestCompilePrograms {
                   r.put(0, 6);
                   return JSON.stringify(r) + " " + r.size();
                 }""")).isEqualTo("{\"0\":6} 1");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testNumericSpreadWidening(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const counts: Array<int> = [1, 2];
+                  const all = [...counts, 2.5];
+                  return all[1] / 4;
+                }""")).isEqualTo(0.5D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const prices: Array<float> = [1.5];
+                  const all = [...prices, 2.5];
+                  return all[0] + all[1];
+                }""")).isEqualTo(4.0D);
+        Assertions.assertThat(run(jdkVersion, "$", """
+                function f() {
+                  const ids: Array<long> = [1, 2];
+                  const all = [0.5, ...ids];
+                  return all[2] / 4;
+                }""")).isEqualTo(0.5D);
     }
 
     @ParameterizedTest

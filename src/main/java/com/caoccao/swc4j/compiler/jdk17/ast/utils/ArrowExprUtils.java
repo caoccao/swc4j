@@ -101,7 +101,7 @@ public final class ArrowExprUtils {
             GenericTypeInfo.ElementType returnType =
                     typeResolver.inferElementType((ISwc4jAstExpr) arrowExpr.getBody());
             return typeResolver.createReturnTypeInfo(returnType.type() == null
-                    ? GenericTypeInfo.ElementType.OBJECT : returnType);
+                    ? GenericTypeInfo.ElementType.NULL_RESULT : returnType);
         } finally {
             compiler.getMemory().popCompilationContext();
         }

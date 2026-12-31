@@ -197,9 +197,9 @@ public final class AstUtils {
      */
     public static String getConstantName(ByteCodeCompiler compiler, ISwc4jAstExpr expr)
             throws Swc4jByteCodeCompilerException {
-        Object value = TypeGuardUtils.getValue(compiler, LiteralUtils.getConstant(compiler, expr));
+        Object value = TypeGuardUtils.getValue(compiler, LiteralUtils.getConstantValue(compiler, expr));
         return value instanceof String name ? name
-                : value instanceof java.math.BigDecimal number ? number.toPlainString() : null;
+                : value instanceof java.math.BigDecimal number ? JsNumberUtils.toString(number.doubleValue()) : null;
     }
 
     /**

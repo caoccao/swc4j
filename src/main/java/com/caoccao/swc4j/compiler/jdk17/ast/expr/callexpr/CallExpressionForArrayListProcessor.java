@@ -608,8 +608,24 @@ public final class CallExpressionForArrayListProcessor extends BaseApiCallProces
     }
 
     private void setCallbackTypes(
-            ApiCall call, List<GenericTypeInfo.ElementType> paramTypes, GenericTypeInfo.ElementType returnType) {
-        compiler.getMemory().getCallbackTypes().put(AstUtils.stripParentheses(call.args().get(0).getExpr()),
+            ApiCall call, List<GenericTypeInfo.ElementType> paramTypes, GenericTypeInfo.ElementType returnType)
+            throws Swc4jByteCodeCompilerException {
+        var callback = AstUtils.stripParentheses(call.args().get(0).getExpr());
+        var resolver = compiler.getFunctionTypeResolver();
+        if (!(callback instanceof Swc4jAstArrowExpr || callback instanceof Swc4jAstFnExpr)) {
+            var function = compiler.getTypeResolver().inferElementType(callback);
+            var signature = resolver.getFunctionTypeInfo(function);
+            if (signature != null) {
+                var sam = compiler.getMemory().getScopedFunctionalInterfaceRegistry().getSamMethodInfo(
+                        TypeConversionUtils.descriptorToInternalName(function.type()));
+                var types = signature.getParameterTypes();
+                int fixed = sam != null && sam.isVarArgs() ? types.size() - 1 : types.size();
+                for (int i = 0; i < Math.min(fixed, paramTypes.size()); i++) {
+                    resolver.checkCallbackParameter(callback, paramTypes.get(i).type(), types.get(i).type());
+                }
+            }
+        }
+        compiler.getMemory().getCallbackTypes().put(callback,
                 GenericTypeInfo.ofFunction(paramTypes, returnType));
     }
 

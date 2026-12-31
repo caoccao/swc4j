@@ -417,7 +417,7 @@ public abstract class ValueLocation {
             }
             if (ErrorApiUtils.getPropertyType(name) != null
                     && ClassHierarchyUtils.isAssignable(compiler, objType, ConstantJavaType.LJAVA_LANG_THROWABLE)) {
-                return new ErrorPropertyLocation(compiler, ast, receiver, name, objType);
+                return new ErrorPropertyLocation(compiler, ast, receiver, name);
             }
         }
         if (name != null) {
@@ -478,6 +478,14 @@ public abstract class ValueLocation {
         MemberResolver.ResolvedProperty indexProperty =
                 name != null && name.startsWith("#") ? null : memberResolver.findProperty(owner, JavaTypeInfo.INDEX_PROPERTY);
         if (indexProperty == null && keyExpr != null) {
+            GenericTypeInfo keys = compiler.getTypeResolver().inferGenericTypeInfo(keyExpr);
+            if (keys != null && keys.getLiterals() != null) {
+                for (Object key : keys.getLiterals()) {
+                    String candidate = String.valueOf(key);
+                    memberResolver.findAccessibleField(ast, owner, candidate, objType);
+                    memberResolver.checkPendingMember(owner, candidate);
+                }
+            }
             var members = compiler.getTypeResolver().getMemberTypes(objElementType, true);
             if (name == null ? !members.isEmpty() : members.containsKey(name)) {
                 return new EntryLocation(compiler, ast, receiver, GenericTypeInfo.ElementType.OBJECT.withTypeInfo(
@@ -1077,21 +1085,17 @@ public abstract class ValueLocation {
     }
 
     private static final class ErrorPropertyLocation extends ReceiverLocation {
-        private static final String JS_ERROR = "com/caoccao/swc4j/exceptions/JsError";
-        private final boolean isAssignable;
         private final String name;
 
         private ErrorPropertyLocation(
-                ByteCodeCompiler compiler, ISwc4jAst ast, CodePart receiver, String name, String objType) {
+                ByteCodeCompiler compiler, ISwc4jAst ast, CodePart receiver, String name) {
             super(compiler, ast, receiver, new GenericTypeInfo.ElementType(ErrorApiUtils.getPropertyType(name), null));
             this.name = name;
-            isAssignable = ErrorApiUtils.isAssignable(name)
-                    && ClassHierarchyUtils.isAssignable(compiler, objType, "L" + JS_ERROR + ";");
         }
 
         @Override
         public void checkAssignable() throws Swc4jByteCodeCompilerException {
-            if (!isAssignable) {
+            if (!ErrorApiUtils.isAssignable(name)) {
                 throw getException(compiler, ast, "Cannot assign to the property " + name + " of an exception");
             }
         }
@@ -1105,8 +1109,8 @@ public abstract class ValueLocation {
         @Override
         public void generateStore(CodeBuilder code, ClassWriter classWriter) throws Swc4jByteCodeCompilerException {
             checkAssignable();
-            code.invokevirtual(classWriter.getConstantPool().addMethodRef(
-                    JS_ERROR, JvmNameUtils.getSetterName(name), "(" + getType() + ")V"));
+            code.invokestatic(classWriter.getConstantPool().addMethodRef(
+                    ERROR_API_UTILS, JvmNameUtils.getSetterName(name), "(Ljava/lang/Throwable;" + getType() + ")V"));
         }
     }
 

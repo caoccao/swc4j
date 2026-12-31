@@ -248,6 +248,66 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
 
     @ParameterizedTest
     @EnumSource(JdkVersion.class)
+    public void testDefaultParametersInOverrides(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Shape {
+                  scale(f: double): String {
+                    return "base";
+                  }
+                }
+                class Square extends Shape {
+                  scale(f = 2): String {
+                    return `square ${f}`;
+                  }
+                }
+                function f() {
+                  const s: Shape = new Square();
+                  return s.scale(5);
+                }""")).isEqualTo("square 5");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                abstract class Shape {
+                  abstract scale(f: double): String;
+                }
+                class Square extends Shape {
+                  scale(f = 2): String {
+                    return `square ${f}`;
+                  }
+                }
+                function f() {
+                  const s: Shape = new Square();
+                  return s.scale(5);
+                }""")).isEqualTo("square 5");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Shape<T> {
+                  scale(f: T): String;
+                }
+                class Square implements Shape<double> {
+                  scale(f = 2): String {
+                    return `square ${f}`;
+                  }
+                }
+                function f() {
+                  const s: Shape<double> = new Square();
+                  return s.scale(5);
+                }""")).isEqualTo("square 5");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                interface Shape {
+                  scale(f: double): String;
+                }
+                class Square implements Shape {
+                  factor = 2;
+                  scale(f = this.factor): String {
+                    return `square ${f}`;
+                  }
+                }
+                function f() {
+                  const s: Shape = new Square();
+                  return s.scale(5);
+                }""")).isEqualTo("square 5");
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
     public void testDuplicateDeclarations(JdkVersion jdkVersion) throws Exception {
         assertNotCompilable(jdkVersion, """
                 namespace n {
@@ -832,6 +892,43 @@ public class TestByteCodeCompilerClasses extends BaseTestCompilePrograms {
                     }
                   }
                 }""")).isEqualTo(4);
+    }
+
+    @ParameterizedTest
+    @EnumSource(JdkVersion.class)
+    public void testInferenceFromInheritedConstructors(JdkVersion jdkVersion) throws Exception {
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Box<T> {
+                  constructor(public value: T) {}
+                }
+                class Named<T> extends Box<T> {}
+                function f() {
+                  return new Named("q").value.toUpperCase();
+                }""")).isEqualTo("Q");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Box<T> {
+                  constructor(public value: T) {}
+                }
+                class Names<T> extends Box<Array<T>> {
+                  first(): T {
+                    return this.value[0];
+                  }
+                }
+                function f() {
+                  return new Names(["q"]).first().toUpperCase();
+                }""")).isEqualTo("Q");
+        Assertions.assertThat(run(jdkVersion, "$", """
+                class Mapper<T> {
+                  constructor(public apply: (v: T) => T) {}
+                }
+                class Twice<T> extends Mapper<T> {
+                  run(v: T): T {
+                    return this.apply(this.apply(v));
+                  }
+                }
+                function f() {
+                  return new Twice((s: String) => s + "!").run("a").toUpperCase();
+                }""")).isEqualTo("A!!");
     }
 
     @ParameterizedTest
